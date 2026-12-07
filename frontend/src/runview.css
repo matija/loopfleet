@@ -179,14 +179,6 @@
   border-color: var(--c-danger);
 }
 
-.run-view__body {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) 280px;
-  gap: var(--space-3);
-  min-height: 0;
-  flex: 1 1 auto;
-}
-
 .run-view__stream {
   min-height: 0;
   overflow-y: auto;

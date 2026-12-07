@@ -490,7 +490,7 @@ export default function App() {
       setRuns((prev) =>
         prev.map((r) =>
           r.runId === p.run_id
-            ? { ...r, autoMerge: undefined, autoMergeFailed: { reason: p.reason } }
+            ? { ...r, autoMergeFailed: { reason: p.reason } }
             : r,
         ),
       );

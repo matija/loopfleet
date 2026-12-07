@@ -28,6 +28,23 @@ pub use discovery::{discover, discover_all, spec_for, AgentSpec, AgentStatus, KN
 pub use pi::PiAdapter;
 pub use stub::StubAdapter;
 
+const EXCERPT_LIMIT: usize = 2000;
+
+fn compact(value: &serde_json::Value) -> String {
+    serde_json::to_string(value).unwrap_or_default()
+}
+
+fn excerpt(text: &str) -> String {
+    if text.len() <= EXCERPT_LIMIT {
+        return text.to_string();
+    }
+    let mut end = EXCERPT_LIMIT;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &text[..end])
+}
+
 /// Build the base [`Command`] for spawning `program`, honoring the run's opaque
 /// sandbox `wrapper` prefix ([`RunSpec::wrapper`]).
 ///
@@ -90,8 +107,26 @@ pub use loopfleet_core::{
 };
 
 #[cfg(test)]
-mod command_tests {
+mod tests {
     use super::*;
+
+    #[test]
+    fn excerpt_leaves_text_at_the_limit_unchanged() {
+        let text = "x".repeat(EXCERPT_LIMIT);
+        assert_eq!(excerpt(&text), text);
+    }
+
+    #[test]
+    fn excerpt_marks_truncation_at_the_limit() {
+        let prefix = "x".repeat(EXCERPT_LIMIT);
+        assert_eq!(excerpt(&format!("{prefix}y")), format!("{prefix}…"));
+    }
+
+    #[test]
+    fn excerpt_does_not_split_a_multibyte_character() {
+        let prefix = "x".repeat(EXCERPT_LIMIT - 1);
+        assert_eq!(excerpt(&format!("{prefix}é")), format!("{prefix}…"));
+    }
 
     #[test]
     fn sandboxed_agents_receive_writable_cargo_home() {

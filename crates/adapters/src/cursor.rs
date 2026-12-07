@@ -31,11 +31,9 @@ use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::mpsc;
 
-use crate::{AdapterError, AgentAdapter, RunHandle, RunSpec, SessionHandle, SessionSeed};
-
-/// Longest excerpt (in bytes, on a char boundary) kept for tool inputs and
-/// results — the event log stores excerpts, not full payloads.
-const EXCERPT_LIMIT: usize = 2000;
+use crate::{
+    compact, excerpt, AdapterError, AgentAdapter, RunHandle, RunSpec, SessionHandle, SessionSeed,
+};
 
 /// The cursor-agent headless adapter. Stateless; each `start_run` spawns its own
 /// process and mapper.
@@ -335,22 +333,6 @@ fn subtype(v: &Value) -> Option<&str> {
 }
 
 /// Compact (no-whitespace) JSON, for tool-input excerpts.
-fn compact(v: &Value) -> String {
-    serde_json::to_string(v).unwrap_or_default()
-}
-
-/// Truncates to [`EXCERPT_LIMIT`] on a char boundary, marking elision.
-fn excerpt(s: &str) -> String {
-    if s.len() <= EXCERPT_LIMIT {
-        return s.to_string();
-    }
-    let mut end = EXCERPT_LIMIT;
-    while !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}…", &s[..end])
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -556,14 +538,6 @@ mod tests {
             mapper.map_line("{not json}"),
             Err(AdapterError::Protocol(_))
         ));
-    }
-
-    #[test]
-    fn excerpt_truncates_on_char_boundary() {
-        let long = "x".repeat(EXCERPT_LIMIT + 50);
-        let out = excerpt(&long);
-        assert!(out.ends_with('…'));
-        assert_eq!(out.chars().filter(|c| *c == 'x').count(), EXCERPT_LIMIT);
     }
 
     /// End-to-end against the real `cursor-agent` binary in a throwaway git repo.

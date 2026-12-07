@@ -24,15 +24,6 @@ export function FolderIcon({ size = 16, className }: IconProps) {
   );
 }
 
-export function FolderPlusIcon({ size = 16, className }: IconProps) {
-  return (
-    <svg width={size} height={size} className={className} {...defaultProps}>
-      <path d="M3 6a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" />
-      <path d="M12 10.5v5M9.5 13h5" />
-    </svg>
-  );
-}
-
 export function SearchIcon({ size = 16, className }: IconProps) {
   return (
     <svg width={size} height={size} className={className} {...defaultProps}>
@@ -112,16 +103,6 @@ export function DiffIcon({ size = 16, className }: IconProps) {
       <path d="M9 3v6M6 6h6" />
       <path d="M15 15v6M12 18h6" />
       <path d="M4 12h16" />
-    </svg>
-  );
-}
-
-export function TerminalIcon({ size = 16, className }: IconProps) {
-  return (
-    <svg width={size} height={size} className={className} {...defaultProps}>
-      <rect x="3" y="4" width="18" height="16" rx="2" />
-      <path d="M7 9l4 3-4 3" />
-      <path d="M13 15h4" />
     </svg>
   );
 }
@@ -246,17 +227,6 @@ export function PanelBottomIcon({ size = 16, className }: IconProps) {
   );
 }
 
-export function MaximizeIcon({ size = 16, className }: IconProps) {
-  return (
-    <svg width={size} height={size} className={className} {...defaultProps}>
-      <path d="M9 3H5a2 2 0 0 0-2 2v4" />
-      <path d="M15 3h4a2 2 0 0 1 2 2v4" />
-      <path d="M9 21H5a2 2 0 0 1-2-2v-4" />
-      <path d="M15 21h4a2 2 0 0 0 2-2v-4" />
-    </svg>
-  );
-}
-
 // A short checklist glyph: rows of tasks, one already ticked.
 export function ChecklistIcon({ size = 16, className }: IconProps) {
   return (
@@ -286,16 +256,6 @@ export function MinusIcon({ size = 16, className }: IconProps) {
 }
 
 // A document-with-checklist glyph: a plan file waiting to be added.
-export function DocPlusIcon({ size = 26, className }: IconProps) {
-  return (
-    <svg width={size} height={size} className={className} {...defaultProps}>
-      <path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z" />
-      <path d="M14 3v5h5" />
-      <path d="M8.5 13h7M8.5 16.5h4.5" />
-    </svg>
-  );
-}
-
 // An archive-box glyph: a lidded box, for moving a plan out of the live list
 // and into the project's prds/ directory.
 export function ArchiveIcon({ size = 16, className }: IconProps) {

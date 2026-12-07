@@ -7,10 +7,10 @@ use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
 
-use crate::{AdapterError, AgentAdapter, RunHandle, RunSpec, SessionHandle, SessionSeed};
+use crate::{
+    compact, excerpt, AdapterError, AgentAdapter, RunHandle, RunSpec, SessionHandle, SessionSeed,
+};
 use loopfleet_core::adapter::SteerRequest;
-
-const EXCERPT_LIMIT: usize = 2000;
 
 pub struct CodexAdapter;
 
@@ -432,21 +432,6 @@ fn mcp_name(item: &Value) -> String {
     } else {
         format!("{server}.{tool}")
     }
-}
-
-fn compact(value: &Value) -> String {
-    serde_json::to_string(value).unwrap_or_default()
-}
-
-fn excerpt(text: &str) -> String {
-    if text.len() <= EXCERPT_LIMIT {
-        return text.to_string();
-    }
-    let mut end = EXCERPT_LIMIT;
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}…", &text[..end])
 }
 
 #[cfg(test)]

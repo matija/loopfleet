@@ -721,13 +721,6 @@
   margin: var(--space-4) 0;
 }
 
-.task-tab__actions {
-  display: flex;
-  align-items: center;
-  gap: var(--space-4);
-  flex-wrap: wrap;
-}
-
 .task-row__popover {
   display: block;
   padding: 0;

@@ -266,14 +266,6 @@ pub fn list_sweep_candidates(conn: &Connection) -> rusqlite::Result<Vec<SweepCan
     rows.collect()
 }
 
-/// Every run id on record, for `sweep_worktrees` to tell an orphan worktree
-/// directory (no matching run row at all) apart from a known run's checkout.
-pub fn all_run_ids(conn: &Connection) -> rusqlite::Result<Vec<String>> {
-    let mut stmt = conn.prepare("SELECT id FROM runs")?;
-    let rows = stmt.query_map([], |r| r.get(0))?;
-    rows.collect()
-}
-
 /// The project a run belongs to (joined through plan → project), or `None` if
 /// the run doesn't exist. Used to re-arm a persisted pending resume at startup,
 /// which only carries the run id, not the project id `launch_run` needs.

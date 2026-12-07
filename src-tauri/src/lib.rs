@@ -12,7 +12,7 @@ use loopfleet_core::{
 };
 use loopfleet_gitx::GitActor;
 use loopfleet_sandbox::{confine_prefix, RenderParams};
-use loopfleet_store::{Connection, NewRun, Project, RunSummary};
+use loopfleet_store::{Connection, NewRun, Project};
 use tauri::ipc::Channel;
 use tauri::menu::{Menu, MenuItem};
 use tauri::{AppHandle, Emitter, Listener, Manager, State};
@@ -59,10 +59,6 @@ struct AppState {
     /// `scheduled_launches` row id, so `cancel_scheduled_launch` can abort it
     /// before it fires.
     scheduled_launches: Arc<Mutex<HashMap<i64, tauri::async_runtime::JoinHandle<()>>>>,
-    /// Handle to a run's armed auto-merge countdown, keyed by run id, so a
-    /// future cancel path can abort it before it fires. Armed when a run
-    /// reaches a terminal state and [`should_auto_merge`] says to.
-    scheduled_auto_merges: Arc<Mutex<HashMap<String, tauri::async_runtime::JoinHandle<()>>>>,
     /// The last usage snapshot published to the UI for each agent, keyed by
     /// agent key. Purely a de-duplication ledger for the `agent_usage` event:
     /// a snapshot is emitted only when it says something different from what
@@ -164,38 +160,6 @@ struct AutopilotResumePromptPayload {
     scheduled_launch_id: i64,
 }
 
-/// A run was completed, unaccepted, and mergeable when the app last quit —
-/// its auto-merge countdown (if any) lived only in memory and is gone now
-/// that the process has restarted (see `question_stalled_auto_merges`).
-/// Rather than silently re-arm it and merge behind the user's back after an
-/// unknown amount of time away, it's surfaced as a question for them to
-/// answer explicitly, mirroring `AutopilotResumePromptPayload`.
-#[derive(Clone, serde::Serialize)]
-struct AutoMergePendingQuestionPayload {
-    run_id: String,
-    plan_id: String,
-    task_anchor: String,
-}
-
-/// A run's auto-merge countdown has armed, pushed to the UI so it can show
-/// when the merge will fire (and offer to cancel it). `target_branch` is
-/// empty for the repo's currently checked-out branch (see [`use_run`]).
-/// `merge_at` is RFC 3339.
-#[derive(Clone, serde::Serialize)]
-struct AutoMergeArmedPayload {
-    run_id: String,
-    task_anchor: String,
-    target_branch: String,
-    merge_at: String,
-}
-
-/// A previously armed auto-merge countdown was cancelled before it fired. The
-/// run stays in its terminal state, unaccepted, until the user acts on it.
-#[derive(Clone, serde::Serialize)]
-struct AutoMergeCancelledPayload {
-    run_id: String,
-}
-
 /// A fired auto-merge attempt failed — a dirty-tree refusal, a conflict, or
 /// any other error from [`merge_and_accept_run`]. The run stays in its
 /// terminal state, unaccepted; nothing else in the chain (e.g. a resume) is
@@ -203,18 +167,6 @@ struct AutoMergeCancelledPayload {
 #[derive(Clone, serde::Serialize)]
 struct AutoMergeFailedPayload {
     run_id: String,
-    reason: String,
-}
-
-/// Auto-advance declined to chain the plan's next task after an auto-merge —
-/// the concurrency cap was already met, the plan already had an auto-advance
-/// launch pending, or (`reason: "plan complete"`) there was no not-started
-/// task left to chain. The plan sits idle until the user launches a task by
-/// hand (or, for the first two reasons, the blocking condition clears on its
-/// own — a run finishes, the pending launch fires).
-#[derive(Clone, serde::Serialize)]
-struct AutoAdvanceStoppedPayload {
-    plan_id: String,
     reason: String,
 }
 
@@ -230,13 +182,8 @@ enum AutoAdvanceOutcome {
         model: Option<String>,
         max_iterations: u32,
     },
-    /// Auto-advance is blocked from chaining right now (cap or pending launch).
-    Blocked {
-        plan_id: String,
-        reason: loopfleet_core::autopilot::AutoAdvanceBlockedReason,
-    },
     /// No not-started task remains — the plan itself is done.
-    PlanComplete { plan_id: String },
+    PlanComplete,
 }
 
 /// Persist one event to the run's log and push it to the live UI. Returns the
@@ -571,22 +518,6 @@ fn plan_overview(project_id: String, state: State<'_, AppState>) -> Result<Vec<P
     loopfleet_core::plan_overview(&conn, &project).map_err(|e| e.to_string())
 }
 
-/// The raw markdown of a single plan document, resolved by `plan_id`. Read-only:
-/// unlike `plan_overview` it neither parses tasks nor syncs anything into the
-/// store — it just reads the frozen plan file recorded for the plan and returns
-/// it verbatim, for the UI to render the full PRD on demand.
-/// Off the main thread (`command(async)`): reads a whole plan file off disk.
-#[tauri::command(async)]
-fn plan_document(plan_id: String, state: State<'_, AppState>) -> Result<String, String> {
-    let file_path = {
-        let conn = state.db.lock().unwrap();
-        loopfleet_store::plan_file_path(&conn, &plan_id)
-            .map_err(|e| e.to_string())?
-            .ok_or_else(|| format!("unknown plan: {plan_id}"))?
-    };
-    std::fs::read_to_string(&file_path).map_err(|e| format!("reading plan {file_path}: {e}"))
-}
-
 #[derive(serde::Serialize)]
 struct PlanEditProposal {
     edit_id: String,
@@ -894,7 +825,6 @@ async fn launch_run(
         state.taps.clone(),
         state.unacknowledged_runs.clone(),
         state.scheduled_resumes.clone(),
-        state.scheduled_auto_merges.clone(),
         0,
         None,
     )
@@ -947,7 +877,6 @@ async fn repair_run(
         state.taps.clone(),
         state.unacknowledged_runs.clone(),
         state.scheduled_resumes.clone(),
-        state.scheduled_auto_merges.clone(),
         0,
         Some(run_id),
     )
@@ -1014,7 +943,6 @@ async fn continue_plan(
         state.taps.clone(),
         state.unacknowledged_runs.clone(),
         state.scheduled_resumes.clone(),
-        state.scheduled_auto_merges.clone(),
         0,
         repair_of.clone(),
     )
@@ -1052,7 +980,6 @@ fn spawn_run(
     taps: Arc<Mutex<HashMap<String, mpsc::Sender<Tap>>>>,
     unacknowledged: Arc<AtomicI64>,
     scheduled_resumes: Arc<Mutex<HashMap<String, tauri::async_runtime::JoinHandle<()>>>>,
-    scheduled_auto_merges: Arc<Mutex<HashMap<String, tauri::async_runtime::JoinHandle<()>>>>,
     // How many prior resumes led to this run: 0 for a fresh manual launch,
     // otherwise the attempt number of the pending resume that spawned it.
     // Carried forward (and capped at `MAX_RESUME_ATTEMPTS`) so a chain of
@@ -1261,7 +1188,6 @@ If no failure reason was recorded, inspect the partial work and diagnose the mis
     let taps = taps.clone();
     let unacknowledged = unacknowledged.clone();
     let scheduled_resumes = scheduled_resumes.clone();
-    let scheduled_auto_merges = scheduled_auto_merges.clone();
     let sched = (
         app.clone(),
         db.clone(),
@@ -1271,7 +1197,6 @@ If no failure reason was recorded, inspect the partial work and diagnose the mis
         taps.clone(),
         unacknowledged.clone(),
         scheduled_resumes.clone(),
-        scheduled_auto_merges.clone(),
     );
     tauri::async_runtime::spawn(async move {
         // Watch the worktree for file changes (the app-sourced `FileChanged`
@@ -1367,10 +1292,6 @@ If no failure reason was recorded, inspect the partial work and diagnose the mis
 
         // Arm the auto-merge countdown when the terminal state, acceptance, and
         // snapshot presence all line up (`should_auto_merge`, PRD: Autopilot).
-        // When the countdown elapses (and hasn't been cancelled via
-        // `cancel_auto_merge`, which aborts this handle first) it performs the
-        // merge through the exact same `merge_and_accept_run` path `use_run`
-        // uses, into the run's current branch (no custom target).
         let accepted = db
             .lock()
             .ok()
@@ -1401,18 +1322,7 @@ If no failure reason was recorded, inspect the partial work and diagnose the mis
             }
         }
         if let AutoMergeDecision::Arm { delay_seconds } = decision {
-            let merge_at = OffsetDateTime::now_utc() + time::Duration::seconds(delay_seconds as i64);
-            let _ = app.emit(
-                "auto_merge_armed",
-                AutoMergeArmedPayload {
-                    run_id: cfg.run_id.clone(),
-                    task_anchor: rerun.1.clone(),
-                    target_branch: String::new(),
-                    merge_at: merge_at.format(&Rfc3339).unwrap_or_else(|_| merge_at.to_string()),
-                },
-            );
             let auto_merge_run_id = cfg.run_id.clone();
-            let auto_merges_for_task = scheduled_auto_merges.clone();
             let auto_merge_db = db.clone();
             let auto_merge_git = git.clone();
             let auto_merge_data_dir = data_dir.clone();
@@ -1420,9 +1330,8 @@ If no failure reason was recorded, inspect the partial work and diagnose the mis
             let auto_merge_app = app.clone();
             let auto_advance_settings = settings.clone();
             let auto_merge_task_text = cfg.task_text.clone();
-            let handle = tauri::async_runtime::spawn(async move {
+            tauri::async_runtime::spawn(async move {
                 tokio::time::sleep(std::time::Duration::from_secs(delay_seconds as u64)).await;
-                auto_merges_for_task.lock().unwrap().remove(&auto_merge_run_id);
                 match merge_and_accept_run(
                     &auto_merge_run_id,
                     None,
@@ -1475,12 +1384,12 @@ If no failure reason was recorded, inspect the partial work and diagnose the mis
                                                 .any(|l| {
                                                     l.plan_id == plan_id && l.origin == "auto_advance"
                                                 });
-                                        if let Some(reason) = loopfleet_core::autopilot::should_auto_advance(
+                                        if loopfleet_core::autopilot::should_auto_advance(
                                             active_runs,
                                             auto_advance_settings.concurrency_cap,
                                             has_pending_launch,
-                                        ) {
-                                            return Some(AutoAdvanceOutcome::Blocked { plan_id, reason });
+                                        ).is_some() {
+                                            return None;
                                         }
 
                                         match loopfleet_core::autopilot::next_task(&plan.tasks) {
@@ -1491,7 +1400,7 @@ If no failure reason was recorded, inspect the partial work and diagnose the mis
                                                 model: detail.model,
                                                 max_iterations: detail.max_iterations,
                                             }),
-                                            None => Some(AutoAdvanceOutcome::PlanComplete { plan_id }),
+                                            None => Some(AutoAdvanceOutcome::PlanComplete),
                                         }
                                     })
                             };
@@ -1524,31 +1433,7 @@ If no failure reason was recorded, inspect the partial work and diagnose the mis
                                         state,
                                     );
                                 }
-                                Some(AutoAdvanceOutcome::Blocked { plan_id, reason }) => {
-                                    let reason = match reason {
-                                        loopfleet_core::autopilot::AutoAdvanceBlockedReason::ConcurrencyCapReached => {
-                                            "concurrency_cap_reached"
-                                        }
-                                        loopfleet_core::autopilot::AutoAdvanceBlockedReason::LaunchAlreadyPending => {
-                                            "launch_already_pending"
-                                        }
-                                    };
-                                    let _ = auto_merge_app.emit(
-                                        "auto_advance_stopped",
-                                        AutoAdvanceStoppedPayload {
-                                            plan_id,
-                                            reason: reason.to_string(),
-                                        },
-                                    );
-                                }
-                                Some(AutoAdvanceOutcome::PlanComplete { plan_id }) => {
-                                    let _ = auto_merge_app.emit(
-                                        "auto_advance_stopped",
-                                        AutoAdvanceStoppedPayload {
-                                            plan_id,
-                                            reason: "plan complete".to_string(),
-                                        },
-                                    );
+                                Some(AutoAdvanceOutcome::PlanComplete) => {
                                     if let Some(window) = auto_merge_app.get_webview_window("main") {
                                         if !window.is_focused().unwrap_or(false)
                                             && !notify_run_terminal(
@@ -1569,7 +1454,6 @@ If no failure reason was recorded, inspect the partial work and diagnose the mis
                     }
                 }
             });
-            scheduled_auto_merges.lock().unwrap().insert(cfg.run_id.clone(), handle);
         }
 
         // The UI already reflects terminal state for a focused window, so the
@@ -1607,7 +1491,7 @@ If no failure reason was recorded, inspect the partial work and diagnose the mis
         if outcome.state == RunState::LimitReached && next_attempt <= MAX_RESUME_ATTEMPTS {
             let buffer = resume_buffer(next_attempt);
             if let Some(delay) = delay_until(outcome.reset_at.as_deref(), OffsetDateTime::now_utc(), buffer) {
-                let (app, db, git, data_dir, stops, taps, unacknowledged, scheduled_resumes, scheduled_auto_merges) =
+                let (app, db, git, data_dir, stops, taps, unacknowledged, scheduled_resumes) =
                     sched;
                 let (project_id, task_anchor, agent, model, max_iterations) = rerun;
                 let resume_run_id = cfg.run_id.clone();
@@ -1644,7 +1528,7 @@ If no failure reason was recorded, inspect the partial work and diagnose the mis
                     let _ = spawn_run(
                         project_id, rerun_plan_id, task_anchor, agent, model, max_iterations,
                         app, db, git, data_dir, stops, taps, unacknowledged, resumes_for_task.clone(),
-                        scheduled_auto_merges, next_attempt, next_repair_of,
+                        next_attempt, next_repair_of,
                     )
                     .await;
                     resumes_for_task.lock().unwrap().remove(&resume_run_id);
@@ -1723,7 +1607,6 @@ fn rearm_pending_resumes(app: &AppHandle) {
         let unacknowledged = state.unacknowledged_runs.clone();
         let scheduled_resumes = state.scheduled_resumes.clone();
         let resumes_for_task = scheduled_resumes.clone();
-        let scheduled_auto_merges = state.scheduled_auto_merges.clone();
         let resume_db = db.clone();
         let app = app.clone();
         let resume_run_id = resume.run_id.clone();
@@ -1750,7 +1633,7 @@ fn rearm_pending_resumes(app: &AppHandle) {
             let _ = spawn_run(
                 project_id, plan_id, task_anchor, agent, model, max_iterations,
                 app, db, git, data_dir, stops, taps, unacknowledged, resumes_for_task.clone(),
-                scheduled_auto_merges, attempt, repair_of,
+                attempt, repair_of,
             )
             .await;
             resumes_for_task.lock().unwrap().remove(&resume_run_id);
@@ -2508,7 +2391,6 @@ fn schedule_launch(
         state.unacknowledged_runs.clone(),
         state.scheduled_resumes.clone(),
         state.scheduled_launches.clone(),
-        state.scheduled_auto_merges.clone(),
         id,
         plan_id,
         task_anchor,
@@ -2543,83 +2425,6 @@ fn cancel_scheduled_launch(id: i64, app: AppHandle, state: State<'_, AppState>) 
         }
         None => Err(format!("no scheduled launch: {id}")),
     }
-}
-
-/// Abort a run's armed auto-merge countdown before it fires, keyed by the
-/// run's id. The run itself is left exactly as it landed — completed,
-/// unaccepted — since cancelling the merge is not the same as rejecting the
-/// run. Emits `auto_merge_cancelled` so the UI can drop the "merging at…"
-/// indicator.
-#[tauri::command]
-fn cancel_auto_merge(run_id: String, app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
-    let handle = state.scheduled_auto_merges.lock().unwrap().remove(&run_id);
-    match handle {
-        Some(handle) => {
-            handle.abort();
-            let _ = app.emit(
-                "auto_merge_cancelled",
-                AutoMergeCancelledPayload {
-                    run_id: run_id.clone(),
-                },
-            );
-            Ok(())
-        }
-        None => Err(format!("no armed auto-merge for run: {run_id}")),
-    }
-}
-
-/// Stop autopilot for a plan: abort every armed auto-merge countdown on the
-/// plan's runs, and cancel every launch auto-advance has queued for it —
-/// the single "stop chaining tasks" action, as opposed to
-/// `cancel_auto_merge`/`cancel_scheduled_launch` which each abort one item by
-/// id. Manually scheduled launches (`origin: "manual"`) are left alone, since
-/// those are the user's own doing, not autopilot's. Emits the same
-/// `auto_merge_cancelled`/`scheduled_launch_cancelled` events per item
-/// cancelled, so surfaces watching individual indicators still update.
-/// Unlike `remove_project`, nothing is deleted — runs and the plan itself are
-/// left exactly as they landed; only the pending countdowns/launches are
-/// cleared.
-#[tauri::command]
-fn stop_autopilot(plan_id: String, app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
-    let (runs, launches) = {
-        let conn = state.db.lock().unwrap();
-        (
-            loopfleet_store::list_runs_for_plan(&conn, &plan_id).map_err(|e| e.to_string())?,
-            loopfleet_store::list_scheduled_launches(&conn)
-                .map_err(|e| e.to_string())?
-                .into_iter()
-                .filter(|l| l.plan_id == plan_id && l.origin == "auto_advance")
-                .collect::<Vec<_>>(),
-        )
-    };
-
-    for run in &runs {
-        if let Some(handle) = state.scheduled_auto_merges.lock().unwrap().remove(&run.id) {
-            handle.abort();
-            let _ = app.emit(
-                "auto_merge_cancelled",
-                AutoMergeCancelledPayload {
-                    run_id: run.id.clone(),
-                },
-            );
-        }
-    }
-
-    for launch in &launches {
-        if let Some(handle) = state.scheduled_launches.lock().unwrap().remove(&launch.id) {
-            handle.abort();
-            {
-                let conn = state.db.lock().unwrap();
-                let _ = loopfleet_store::delete_scheduled_launch(&conn, launch.id);
-            }
-            let _ = app.emit(
-                "scheduled_launch_cancelled",
-                ScheduledLaunchCancelledPayload { id: launch.id },
-            );
-        }
-    }
-
-    Ok(())
 }
 
 /// Answer a startup `autopilot_resume_prompt`: accept fires the stalled
@@ -2674,7 +2479,6 @@ fn answer_autopilot_prompt(
         state.unacknowledged_runs.clone(),
         state.scheduled_resumes.clone(),
         state.scheduled_launches.clone(),
-        state.scheduled_auto_merges.clone(),
         launch.id,
         launch.plan_id,
         launch.task_anchor,
@@ -2731,7 +2535,6 @@ fn arm_scheduled_launch(
     unacknowledged: Arc<AtomicI64>,
     scheduled_resumes: Arc<Mutex<HashMap<String, tauri::async_runtime::JoinHandle<()>>>>,
     scheduled_launches: Arc<Mutex<HashMap<i64, tauri::async_runtime::JoinHandle<()>>>>,
-    scheduled_auto_merges: Arc<Mutex<HashMap<String, tauri::async_runtime::JoinHandle<()>>>>,
     id: i64,
     plan_id: String,
     task_anchor: String,
@@ -2797,7 +2600,6 @@ fn arm_scheduled_launch(
                         unacknowledged,
                         scheduled_resumes,
                         launches_for_task,
-                        scheduled_auto_merges,
                         id,
                         plan_id,
                         task_anchor,
@@ -2858,7 +2660,6 @@ fn arm_scheduled_launch(
                 taps,
                 unacknowledged,
                 scheduled_resumes,
-                scheduled_auto_merges,
                 0,
                 None,
             )
@@ -2972,7 +2773,6 @@ fn rearm_scheduled_launches(app: &AppHandle) {
             state.unacknowledged_runs.clone(),
             state.scheduled_resumes.clone(),
             state.scheduled_launches.clone(),
-            state.scheduled_auto_merges.clone(),
             launch.id,
             launch.plan_id,
             launch.task_anchor,
@@ -3061,64 +2861,6 @@ fn prompt_stalled_autopilot_resume(app: &AppHandle, mut stalled: Vec<loopfleet_s
         );
         return;
     }
-}
-
-/// Ask the user about any run that was mid-auto-merge-countdown when the app
-/// last quit, rather than silently re-arming it — the auto-merge counterpart
-/// of `rearm_scheduled_launches` turning a recovered `auto_advance` launch
-/// into a question. Unlike a scheduled launch, an auto-merge countdown lives
-/// only in the in-memory `scheduled_auto_merges` map: nothing persists the
-/// `merge_at` it was armed with, so there is no row to read back and no way
-/// to tell a run that was seconds from firing apart from one that only just
-/// became eligible. `should_auto_merge` re-evaluates the exact conditions
-/// that arm the countdown in the first place, though, so any run still
-/// completed, unaccepted, and mergeable by those same rules at startup is
-/// precisely the set that would have been counting down (or about to be) —
-/// each is left un-armed and turned into an `auto_merge_pending_question` for
-/// the user to answer.
-fn question_stalled_auto_merges(app: &AppHandle) {
-    let state = app.state::<AppState>();
-    let conn = state.db.lock().unwrap();
-    let run_ids = loopfleet_store::all_run_ids(&conn).unwrap_or_default();
-    let settings = loopfleet_store::load_settings(&conn).unwrap_or_default();
-
-    for run_id in run_ids {
-        let Ok(Some(detail)) = loopfleet_store::load_run(&conn, &run_id) else {
-            continue;
-        };
-        if detail.repair_of.is_some() {
-            continue;
-        }
-        let Some(run_state) = RunState::from_token(&detail.status) else {
-            continue;
-        };
-        let has_snapshot = loopfleet_store::load_iterations(&conn, &run_id)
-            .map(|its| its.iter().any(|it| it.shadow_ref.as_deref().is_some_and(|s| !s.is_empty())))
-            .unwrap_or(false);
-        let merge_in_progress =
-            loopfleet_gitx::merge_in_progress(std::path::Path::new(&detail.repo_path)).unwrap_or(false);
-
-        let decision =
-            should_auto_merge(run_state, detail.accepted, has_snapshot, merge_in_progress, &settings);
-        if let AutoMergeDecision::Arm { .. } = decision {
-            let _ = app.emit(
-                "auto_merge_pending_question",
-                AutoMergePendingQuestionPayload {
-                    run_id: detail.id,
-                    plan_id: detail.plan_id,
-                    task_anchor: detail.task_anchor,
-                },
-            );
-        }
-    }
-}
-
-/// Every run bound to any task in `plan_id`. The plan view groups these by
-/// `task_anchor` so each task can list its runs and open their timelines.
-#[tauri::command]
-fn plan_runs(plan_id: String, state: State<'_, AppState>) -> Result<Vec<RunSummary>, String> {
-    let conn = state.db.lock().unwrap();
-    loopfleet_store::list_runs_for_plan(&conn, &plan_id).map_err(|e| e.to_string())
 }
 
 /// A run's timeline: its iterations as rows, the events that occurred during
@@ -3654,7 +3396,6 @@ pub fn run() {
                 unacknowledged_runs: Arc::new(AtomicI64::new(0)),
                 scheduled_resumes: Arc::new(Mutex::new(HashMap::new())),
                 scheduled_launches: Arc::new(Mutex::new(HashMap::new())),
-                scheduled_auto_merges: Arc::new(Mutex::new(HashMap::new())),
                 published_usage: Arc::new(Mutex::new(HashMap::new())),
             });
 
@@ -3717,11 +3458,6 @@ pub fn run() {
                 // Same recovery for user-scheduled launches (see
                 // `rearm_scheduled_launches`).
                 rearm_scheduled_launches(&app_handle);
-                // A run left completed, unaccepted, and mergeable was mid
-                // auto-merge-countdown when the app quit (see
-                // `question_stalled_auto_merges`); ask the user rather than
-                // silently re-arming it.
-                question_stalled_auto_merges(&app_handle);
 
                 let mut ticker = tokio::time::interval(std::time::Duration::from_secs(60 * 60));
                 ticker.tick().await; // first tick fires immediately; already swept above
@@ -3787,7 +3523,6 @@ pub fn run() {
             project_sandbox_writes,
             set_project_sandbox_writes,
             plan_overview,
-            plan_document,
             plan_edit,
             plan_create,
             plan_edit_apply,
@@ -3795,7 +3530,6 @@ pub fn run() {
             launch_run,
             repair_run,
             continue_plan,
-            plan_runs,
             run_timeline,
             stop_run,
             tap_run,
@@ -3803,8 +3537,6 @@ pub fn run() {
             cancel_scheduled_resume,
             schedule_launch,
             cancel_scheduled_launch,
-            cancel_auto_merge,
-            stop_autopilot,
             answer_autopilot_prompt,
             acknowledge_runs,
             compare_task,

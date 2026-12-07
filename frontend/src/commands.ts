@@ -15,7 +15,6 @@ import type {
   PlanView,
   Project,
   ProjectRemovalPreview,
-  RunSummary,
   RunTimeline,
   Settings,
   SweepResult,
@@ -126,12 +125,6 @@ export function planOverview(projectId: string): Promise<PlanView[]> {
   });
   planOverviewRequests.set(projectId, request);
   return request;
-}
-
-/// The raw markdown of a single plan document, by plan id. Read-only: no store
-/// sync, for rendering the full frozen PRD on demand.
-export function planDocument(planId: string): Promise<string> {
-  return invoke("plan_document", { planId });
 }
 
 /// Run one AI pass over a plan document and return the proposed edit for review.
@@ -262,11 +255,6 @@ export function sweepWorktreesNow(clearMergedLogs = false): Promise<SweepResult>
 /// clearing the in-app `unseen` marker on focus or per-run acknowledge.
 export function acknowledgeRuns(): Promise<void> {
   return invoke("acknowledge_runs");
-}
-
-/// Every run bound to any task in a plan.
-export function planRuns(planId: string): Promise<RunSummary[]> {
-  return invoke("plan_runs", { planId });
 }
 
 /// A run's timeline: iterations, per-iteration events, per-iteration diff.

@@ -4,9 +4,7 @@
 // — headings, prose, and lists — for reference while supervising runs.
 //
 // The source is `plan_overview`'s `markdown` field, which the backend reads
-// straight from the plan file (`core::overview`, same bytes `plan_document`
-// returns), so no extra command is needed. A dependency-free renderer turns it
-// into elements (see markdown.tsx).
+// straight from the plan file (`core::overview`).
 //
 // Each document can be edited by the default AI agent — never by hand (manual
 // markdown editing is a non-goal) and never as a silent write. The affordance
