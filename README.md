@@ -48,9 +48,9 @@ use notes (`can_steer() == false`).
 ## Download
 
 <!-- download-links:start -->
-**Download Loopfleet 0.3.17** —
-[Apple Silicon](https://github.com/matija/loopfleet/releases/download/0.3.17/Loopfleet_0.3.17_aarch64.dmg)
-· [Intel](https://github.com/matija/loopfleet/releases/download/0.3.17/Loopfleet_0.3.17_x64.dmg)
+**Download Loopfleet 0.4.0** —
+[Apple Silicon](https://github.com/matija/loopfleet/releases/download/0.4.0/Loopfleet_0.4.0_aarch64.dmg)
+· [Intel](https://github.com/matija/loopfleet/releases/download/0.4.0/Loopfleet_0.4.0_x64.dmg)
 <!-- download-links:end -->
 
 Signed and notarized `.dmg` builds; the app updates itself from there.
