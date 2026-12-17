@@ -21,30 +21,49 @@ export function diffLines(oldText: string, newText: string): TextDiff {
   const m = a.length;
   const n = b.length;
 
-  // lcs[i][j] = length of the longest common subsequence of a[i..] and b[j..].
-  const lcs: number[][] = Array.from({ length: m + 1 }, () =>
-    new Array<number>(n + 1).fill(0),
-  );
-  for (let i = m - 1; i >= 0; i--) {
-    for (let j = n - 1; j >= 0; j--) {
-      lcs[i][j] =
+  const lines: string[] = [];
+  let start = 0;
+  while (start < m && start < n && a[start] === b[start]) {
+    lines.push(" " + a[start]);
+    start++;
+  }
+
+  let endA = m;
+  let endB = n;
+  while (endA > start && endB > start && a[endA - 1] === b[endB - 1]) {
+    endA--;
+    endB--;
+  }
+
+  const width = endB - start + 1;
+  const lcs = new Uint32Array((endA - start + 1) * width);
+  for (let i = endA - 1; i >= start; i--) {
+    const row = (i - start) * width;
+    for (let j = endB - 1; j >= start; j--) {
+      const k = row + j - start;
+      lcs[k] =
         a[i] === b[j]
-          ? lcs[i + 1][j + 1] + 1
-          : Math.max(lcs[i + 1][j], lcs[i][j + 1]);
+          ? lcs[k + width + 1] + 1
+          : Math.max(lcs[k + width], lcs[k + 1]);
     }
   }
 
-  const lines: string[] = [];
+  function preferDeletion(i: number, j: number): boolean {
+    if (i >= endA || j >= endB) return m - i > n - j;
+    const k = (i - start) * width + j - start;
+    return lcs[k + width] >= lcs[k + 1];
+  }
+
   let insertions = 0;
   let deletions = 0;
-  let i = 0;
-  let j = 0;
+  let i = start;
+  let j = start;
   while (i < m && j < n) {
     if (a[i] === b[j]) {
       lines.push(" " + a[i]);
       i++;
       j++;
-    } else if (lcs[i + 1][j] >= lcs[i][j + 1]) {
+    } else if (preferDeletion(i, j)) {
       lines.push("-" + a[i]);
       deletions++;
       i++;
