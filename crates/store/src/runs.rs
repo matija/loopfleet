@@ -4,7 +4,7 @@
 //! `(plan_id, task_anchor)`. The plan view reads runs back to DERIVE each task's
 //! live `TaskStatus`; acceptance is a separate flag, not a status.
 
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// A run to persist at launch. Worktree/branch/profile/progress paths are
@@ -164,6 +164,29 @@ pub fn load_iterations(conn: &Connection, run_id: &str) -> rusqlite::Result<Vec<
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(rows)
+}
+
+#[derive(Debug, PartialEq, Eq, serde::Serialize)]
+pub struct RunMetadata {
+    pub plan_id: String,
+    pub accepted: bool,
+    pub mergeable: bool,
+}
+
+pub fn run_metadata(conn: &Connection, run_id: &str) -> rusqlite::Result<Option<RunMetadata>> {
+    conn.prepare_cached(
+        "SELECT plan_id, accepted, EXISTS(
+             SELECT 1 FROM iterations WHERE run_id = ?1 AND shadow_ref IS NOT NULL
+         ) FROM runs WHERE id = ?1",
+    )?
+    .query_row([run_id], |row| {
+        Ok(RunMetadata {
+            plan_id: row.get(0)?,
+            accepted: row.get(1)?,
+            mergeable: row.get(2)?,
+        })
+    })
+    .optional()
 }
 
 /// One run with the parent repo it belongs to (joined through plan → project),
@@ -488,6 +511,32 @@ mod tests {
             Some("refs/agentapp/run-r1/iter-1")
         );
         assert_eq!(iters[1].event_log_offset, Some(9));
+    }
+
+    #[test]
+    fn run_metadata_tracks_acceptance_and_any_recorded_snapshot() {
+        let conn = crate::open(":memory:").unwrap();
+        let pid = seed(&conn);
+        assert_eq!(run_metadata(&conn, "r1").unwrap(), None);
+        for id in ["r1", "r2"] {
+            insert_run(&conn, &new_run(id, &pid, "task a", "completed")).unwrap();
+        }
+        insert_iteration(&conn, "r2", 1, "other", None).unwrap();
+        conn.execute("INSERT INTO iterations (run_id, n) VALUES ('r1', 2)", [])
+            .unwrap();
+        let metadata = || run_metadata(&conn, "r1").unwrap().unwrap();
+        assert_eq!(
+            metadata(),
+            RunMetadata {
+                plan_id: pid,
+                accepted: false,
+                mergeable: false,
+            }
+        );
+        insert_iteration(&conn, "r1", 1, "snapshot", None).unwrap();
+        assert!(metadata().mergeable);
+        set_run_accepted(&conn, "r1").unwrap();
+        assert!(metadata().accepted);
     }
 
     #[test]

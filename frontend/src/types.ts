@@ -235,6 +235,12 @@ export type IterationView = {
   diff: DiffView | null;
 };
 
+export type RunMetadata = {
+  plan_id: string;
+  accepted: boolean;
+  mergeable: boolean;
+};
+
 /// A whole run's timeline. `core::timeline::RunTimeline`.
 export type RunTimeline = {
   plan_id: string;

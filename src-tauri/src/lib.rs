@@ -2863,6 +2863,17 @@ fn prompt_stalled_autopilot_resume(app: &AppHandle, mut stalled: Vec<loopfleet_s
     }
 }
 
+#[tauri::command(async)]
+fn run_metadata(
+    run_id: String,
+    state: State<'_, AppState>,
+) -> Result<loopfleet_store::RunMetadata, String> {
+    let conn = state.db.lock().unwrap();
+    loopfleet_store::run_metadata(&conn, &run_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("no run: {run_id}"))
+}
+
 /// A run's timeline: its iterations as rows, the events that occurred during
 /// each, and each iteration's diff (read-only over the app-owned shadow refs).
 /// Off the main thread (`command(async)`): builds a diff per iteration, which
@@ -3530,6 +3541,7 @@ pub fn run() {
             launch_run,
             repair_run,
             continue_plan,
+            run_metadata,
             run_timeline,
             stop_run,
             tap_run,

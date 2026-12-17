@@ -32,8 +32,9 @@ pub use runs::{
     count_active_runs, fail_interrupted_runs, has_active_runs_for_plan,
     has_active_runs_for_project, insert_iteration, insert_run, latest_launch_prefs_for_plan,
     list_runs_for_plan, list_runs_for_project, list_sweep_candidates, load_iterations, load_run,
-    mark_run_reaped, project_id_for_run, run_count_for_plan, set_run_accepted, update_run_status,
-    IterationRow, LastLaunchPrefs, NewRun, ProjectRun, RunDetail, RunSummary, SweepCandidate,
+    mark_run_reaped, project_id_for_run, run_count_for_plan, run_metadata, set_run_accepted,
+    update_run_status, IterationRow, LastLaunchPrefs, NewRun, ProjectRun, RunDetail, RunMetadata,
+    RunSummary, SweepCandidate,
 };
 
 mod agent_usage;

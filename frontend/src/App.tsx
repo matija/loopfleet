@@ -16,7 +16,7 @@ import {
   planOverview,
   projectRemovalPreview,
   removeProject,
-  runTimeline,
+  runMetadata,
   stopRun,
   useRun,
 } from "./commands";
@@ -322,12 +322,11 @@ export default function App() {
   // failure just leaves both flags `undefined` ("not known") rather than
   // asserting a wrong one.
   const refreshRunOutcome = useCallback((runId: string) => {
-    runTimeline(runId)
-      .then((t) => {
-        const mergeable = t.iterations.some((it) => it.shadow_ref !== null);
+    runMetadata(runId)
+      .then(({ accepted, mergeable }) => {
         setRuns((prev) =>
           prev.map((r) =>
-            r.runId === runId ? { ...r, accepted: r.accepted || t.accepted, mergeable } : r,
+            r.runId === runId ? { ...r, accepted: r.accepted || accepted, mergeable } : r,
           ),
         );
       })
@@ -804,7 +803,7 @@ export default function App() {
       if (!run.projectId || !run.taskAnchor) return;
       const maxIterations = run.maxIterations ?? 1;
       try {
-        const detail = await runTimeline(run.runId);
+        const detail = await runMetadata(run.runId);
         const runId = await launchRun({
           planId: detail.plan_id,
           projectId: run.projectId,

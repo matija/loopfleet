@@ -15,6 +15,7 @@ import type {
   PlanView,
   Project,
   ProjectRemovalPreview,
+  RunMetadata,
   RunTimeline,
   Settings,
   SweepResult,
@@ -255,6 +256,10 @@ export function sweepWorktreesNow(clearMergedLogs = false): Promise<SweepResult>
 /// clearing the in-app `unseen` marker on focus or per-run acknowledge.
 export function acknowledgeRuns(): Promise<void> {
   return invoke("acknowledge_runs");
+}
+
+export function runMetadata(runId: string): Promise<RunMetadata> {
+  return invoke("run_metadata", { runId });
 }
 
 /// A run's timeline: iterations, per-iteration events, per-iteration diff.
