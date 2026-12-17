@@ -39,18 +39,19 @@ use crate::{
     compact, excerpt, AdapterError, AgentAdapter, RunHandle, RunSpec, SessionHandle, SessionSeed,
 };
 
-/// The pi headless adapter. Stateless; each `start_run` spawns its own process
+/// The pi headless adapter. Each `start_run` spawns its own process
 /// and mapper.
-pub struct PiAdapter;
+pub struct PiAdapter {
+    pub(crate) can_steer: bool,
+}
 
 #[async_trait]
 impl AgentAdapter for PiAdapter {
     fn can_steer(&self) -> bool {
-        crate::discovery::can_steer("pi")
+        self.can_steer
     }
 
     async fn start_run(&self, spec: &RunSpec) -> Result<RunHandle, AdapterError> {
-        let can_steer = self.can_steer();
         let mut cmd = crate::base_command(&spec.wrapper, "pi");
         cmd.args(["--mode", "rpc", "--append-system-prompt"])
             .arg(loopfleet_core::execution::runner_contract());
@@ -91,7 +92,7 @@ impl AgentAdapter for PiAdapter {
         ));
         Ok(RunHandle {
             events: rx,
-            steer: can_steer.then_some(steer),
+            steer: self.can_steer.then_some(steer),
         })
     }
 
@@ -508,7 +509,7 @@ emit(dict(type='message_end', message=dict(role='assistant', content=[dict(type=
 emit(dict(type='agent_settled', aborted=False))
 sys.stdin.read()
 "#).unwrap();
-        let mut run = PiAdapter
+        let mut run = PiAdapter { can_steer: true }
             .start_run(&RunSpec {
                 cwd: dir.path().into(),
                 prompt: "initial\nprompt".into(),
@@ -517,7 +518,6 @@ sys.stdin.read()
             })
             .await
             .unwrap();
-        assert!(PiAdapter.can_steer());
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
             assert_eq!(run.events.recv().await, Some(NormalizedEvent::TurnStarted));
             let mut replies = Vec::new();
@@ -569,7 +569,7 @@ sys.stdin.read()
 "#,
         )
         .unwrap();
-        let mut run = PiAdapter
+        let mut run = PiAdapter { can_steer: false }
             .start_run(&RunSpec {
                 cwd: dir.path().into(),
                 prompt: "consumed".into(),
@@ -578,6 +578,7 @@ sys.stdin.read()
             })
             .await
             .unwrap();
+        assert!(run.steer.is_none());
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
             assert_eq!(run.events.recv().await, Some(NormalizedEvent::Ended));
             assert_eq!(run.events.recv().await, None);
@@ -604,7 +605,7 @@ print(json.dumps(dict(type='agent_end', willRetry=False)), flush=True)
 "#,
         )
         .unwrap();
-        let mut run = PiAdapter
+        let mut run = PiAdapter { can_steer: true }
             .start_run(&RunSpec {
                 cwd: dir.path().into(),
                 prompt: "initial".into(),
@@ -845,7 +846,6 @@ print(json.dumps(dict(type='agent_end', willRetry=False)), flush=True)
     #[tokio::test]
     #[ignore = "spawns the real pi CLI; needs network + credits"]
     async fn live_run_against_fixture_repo() {
-        use crate::AgentAdapter;
         use std::process::Command as StdCommand;
 
         let dir = tempfile::tempdir().unwrap();
@@ -863,7 +863,8 @@ print(json.dumps(dict(type='agent_end', willRetry=False)), flush=True)
             wrapper: Vec::new(),
             model: None,
         };
-        let mut handle = PiAdapter.start_run(&spec).await.unwrap();
+        let adapter = crate::discover_adapter("pi").await.unwrap();
+        let mut handle = adapter.start_run(&spec).await.unwrap();
 
         let mut events = Vec::new();
         while let Some(ev) = handle.events.recv().await {

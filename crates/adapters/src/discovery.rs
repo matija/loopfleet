@@ -13,6 +13,8 @@
 
 use std::process::Stdio;
 
+use crate::{AgentAdapter, ClaudeAdapter, CodexAdapter, CursorAdapter, PiAdapter};
+use loopfleet_core::UsageSnapshot;
 use serde::Serialize;
 use tokio::process::Command;
 
@@ -104,29 +106,6 @@ fn supports_steering(key: &str, version: Option<&str>) -> bool {
     matches!(parts.as_slice(), [Ok(major), Ok(minor), Ok(patch)] if [*major, *minor, *patch] >= minimum)
 }
 
-pub(crate) fn can_steer(key: &str) -> bool {
-    let Some(spec) = spec_for(key) else {
-        return false;
-    };
-    let Ok(output) = std::process::Command::new(spec.binary)
-        .arg(spec.version_arg)
-        .stdin(Stdio::null())
-        .output()
-    else {
-        return false;
-    };
-    let text = if String::from_utf8_lossy(&output.stdout).trim().is_empty() {
-        &output.stderr
-    } else {
-        &output.stdout
-    };
-    output.status.success()
-        && supports_steering(
-            key,
-            extract_version(&String::from_utf8_lossy(text)).as_deref(),
-        )
-}
-
 /// The result of discovering one agent's CLI.
 #[derive(Debug, Clone, Serialize)]
 pub struct AgentStatus {
@@ -190,16 +169,15 @@ pub async fn discover(spec: &AgentSpec) -> AgentStatus {
             };
             let version = extract_version(&text);
             let version_matches = version.as_deref().map(|v| v == spec.tested_version);
+            let can_steer = supports_steering(spec.key, version.as_deref());
             AgentStatus {
                 key: spec.key.into(),
                 display: spec.display.into(),
                 binary: spec.binary.into(),
                 tested_version: spec.tested_version.into(),
                 installed: true,
-                can_steer: supports_steering(spec.key, version.as_deref()),
-                detail: if steering_minimum(spec.key).is_some()
-                    && !supports_steering(spec.key, version.as_deref())
-                {
+                can_steer,
+                detail: if steering_minimum(spec.key).is_some() && !can_steer {
                     Some("live steering unavailable for this version; use notes".into())
                 } else {
                     version
@@ -216,6 +194,32 @@ pub async fn discover(spec: &AgentSpec) -> AgentStatus {
         }
         Err(e) => missing(format!("could not run '{}': {e}", spec.binary)),
     }
+}
+
+fn build_adapter(agent: &str, can_steer: bool) -> Option<Box<dyn AgentAdapter>> {
+    match agent {
+        "claude" => Some(Box::new(ClaudeAdapter)),
+        "codex" => Some(Box::new(CodexAdapter { can_steer })),
+        "pi" => Some(Box::new(PiAdapter { can_steer })),
+        "cursor" | "cursor-agent" => Some(Box::new(CursorAdapter)),
+        _ => None,
+    }
+}
+
+pub async fn discover_adapter(agent: &str) -> Result<Box<dyn AgentAdapter>, String> {
+    let unknown = || format!("unknown agent: {agent}");
+    let spec = spec_for(agent).ok_or_else(unknown)?;
+    let status = discover(spec).await;
+    if !status.installed {
+        return Err(status
+            .detail
+            .unwrap_or_else(|| format!("{} CLI is not available", spec.display)));
+    }
+    build_adapter(spec.key, status.can_steer).ok_or_else(unknown)
+}
+
+pub async fn probe_usage(agent: &str, now: i64) -> Option<UsageSnapshot> {
+    build_adapter(agent, false)?.usage_snapshot(now).await.ok()
 }
 
 /// Discover all known agents. Four fast `--version` commands run in sequence.
@@ -258,7 +262,6 @@ fn extract_version(output: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::AgentAdapter;
 
     #[test]
     fn steering_requires_supported_versions() {
@@ -279,17 +282,17 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn discovery_agrees_with_adapters() {
-        for (key, adapter) in [
-            ("codex", &crate::CodexAdapter as &dyn AgentAdapter),
-            ("pi", &crate::PiAdapter),
-            ("claude", &crate::ClaudeAdapter),
-            ("cursor", &crate::CursorAdapter),
-        ] {
-            let status = discover(spec_for(key).unwrap()).await;
-            assert_eq!(status.can_steer, adapter.can_steer());
+    #[test]
+    fn adapters_use_the_discovered_steering_capability() {
+        for spec in KNOWN_AGENTS {
+            for supported in [false, true] {
+                let adapter = build_adapter(spec.key, supported).unwrap();
+                let expected = supported && matches!(spec.key, "codex" | "pi");
+                assert_eq!(adapter.can_steer(), expected);
+            }
         }
+        assert!(!build_adapter("cursor-agent", true).unwrap().can_steer());
+        assert!(build_adapter("unknown", true).is_none());
     }
 
     #[test]

@@ -12,16 +12,17 @@ use crate::{
 };
 use loopfleet_core::adapter::SteerRequest;
 
-pub struct CodexAdapter;
+pub struct CodexAdapter {
+    pub(crate) can_steer: bool,
+}
 
 #[async_trait]
 impl AgentAdapter for CodexAdapter {
     fn can_steer(&self) -> bool {
-        crate::discovery::can_steer("codex")
+        self.can_steer
     }
 
     async fn start_run(&self, spec: &RunSpec) -> Result<RunHandle, AdapterError> {
-        let can_steer = self.can_steer();
         let mut cmd = crate::base_command(&spec.wrapper, "codex");
         let mut child = cmd
             .arg("app-server")
@@ -56,7 +57,7 @@ impl AgentAdapter for CodexAdapter {
         ));
         Ok(RunHandle {
             events: rx,
-            steer: can_steer.then_some(steer),
+            steer: self.can_steer.then_some(steer),
         })
     }
 
@@ -441,7 +442,10 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn both_transports_stop_and_reap_at_every_wait() {
-        for adapter in [&CodexAdapter as &dyn AgentAdapter, &crate::PiAdapter] {
+        for adapter in [
+            &CodexAdapter { can_steer: true } as &dyn AgentAdapter,
+            &crate::PiAdapter { can_steer: true },
+        ] {
             for phase in [
                 "startup",
                 "prompt",
@@ -619,8 +623,8 @@ if phase in ['shutdown', 'bounded']:
     #[tokio::test]
     async fn scripted_handshake_and_steering_outcomes() {
         for (codex, adapter) in [
-            (true, &CodexAdapter as &dyn AgentAdapter),
-            (false, &crate::PiAdapter),
+            (true, &CodexAdapter { can_steer: true } as &dyn AgentAdapter),
+            (false, &crate::PiAdapter { can_steer: true }),
         ] {
             for scenario in [
                 "accepted",
@@ -878,8 +882,7 @@ sys.stdin.read()
             wrapper: vec!["python3".into(), script.into_os_string()],
             model: None,
         };
-        assert!(CodexAdapter.can_steer());
-        let mut run = CodexAdapter.start_run(&spec).await.unwrap();
+        let mut run = CodexAdapter { can_steer: true }.start_run(&spec).await.unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
             assert_eq!(
                 run.events.recv().await,
@@ -1008,7 +1011,7 @@ sys.stdin.read()
             model: Some("test-model".into()),
         };
         for _ in 0..2 {
-            let mut run = CodexAdapter.start_run(&spec).await.unwrap();
+            let mut run = CodexAdapter { can_steer: true }.start_run(&spec).await.unwrap();
             let events = tokio::time::timeout(std::time::Duration::from_secs(10), async {
                 let mut events = Vec::new();
                 while let Some(event) = run.events.recv().await {
@@ -1063,7 +1066,8 @@ sys.stdin.read()
                 ],
                 model: None,
             };
-            let mut run = CodexAdapter.start_run(&spec).await.unwrap();
+            let mut run = CodexAdapter { can_steer: false }.start_run(&spec).await.unwrap();
+            assert!(run.steer.is_none());
             tokio::time::timeout(std::time::Duration::from_secs(10), async {
                 assert!(matches!(run.events.recv().await, Some(NormalizedEvent::Failed { reason }) if reason.contains("diagnostic")));
                 assert_eq!(run.events.recv().await, Some(NormalizedEvent::Ended));

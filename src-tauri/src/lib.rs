@@ -3,9 +3,9 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use loopfleet_adapters::{ClaudeAdapter, CodexAdapter, CursorAdapter, PiAdapter};
+use loopfleet_adapters::{discover_adapter, probe_usage};
 use loopfleet_core::{
-    fold_rate_limit, launch_decision, resolve_display, run_loop, should_auto_merge, AgentAdapter,
+    fold_rate_limit, launch_decision, resolve_display, run_loop, should_auto_merge,
     AutoMergeBlockedReason, AutoMergeDecision, CompareView, Delivery, LaunchDecision, LoopConfig,
     NormalizedEvent, PlanView, RateLimitNotice, RunSpec, RunState, RunTimeline, Tap, TaskStatus,
     UsageDisplay, UsageSnapshot, UsageSource, UsageThresholds,
@@ -606,16 +606,8 @@ async fn propose_plan(
     on_activity: Channel<String>,
     state: &AppState,
 ) -> Result<PlanEditProposal, String> {
-    let adapter = build_adapter(&agent).ok_or_else(|| format!("unknown agent '{agent}'"))?;
     let _ = on_activity.send("Checking agent availability…".into());
-    if let Some(spec) = loopfleet_adapters::spec_for(&agent) {
-        let status = loopfleet_adapters::discover(spec).await;
-        if !status.installed {
-            return Err(status
-                .detail
-                .unwrap_or_else(|| format!("{} CLI is not available", spec.display)));
-        }
-    }
+    let adapter = discover_adapter(&agent).await?;
     let _ = on_activity.send("Preparing the workspace…".into());
     let rel = file_path.strip_prefix(&repo_path).map_err(|_| {
         format!(
@@ -991,19 +983,7 @@ fn spawn_run(
     if !(1..=50).contains(&max_iterations) {
         return Err("maximum passes must be between 1 and 50".into());
     }
-    let adapter = build_adapter(&agent).ok_or_else(|| format!("unknown agent: {agent}"))?;
-
-    // Fail fast if the agent CLI isn't installed, before cutting a worktree or
-    // inserting a run record — otherwise the run would spawn, die mid-loop, and
-    // leave an orphan worktree behind (M6: graceful errors when a CLI is missing).
-    if let Some(spec) = loopfleet_adapters::spec_for(&agent) {
-        let status = loopfleet_adapters::discover(spec).await;
-        if !status.installed {
-            return Err(status
-                .detail
-                .unwrap_or_else(|| format!("{} CLI is not available", spec.display)));
-        }
-    }
+    let adapter = discover_adapter(&agent).await?;
 
     let storage_lock = app.state::<AppState>().storage_lock.clone();
     let storage_guard = storage_lock.write().await;
@@ -1791,10 +1771,7 @@ const MAX_LAUNCH_RESCHEDULES: u32 = 3;
 /// observation, then `unknown`.
 async fn resolve_agent_usage(db: &Mutex<Connection>, agent: &str) -> UsageSnapshot {
     let now = now_ms();
-    let probed = match build_adapter(agent) {
-        Some(adapter) => adapter.usage_snapshot(now).await.ok(),
-        None => None,
-    };
+    let probed = probe_usage(agent, now).await;
     probed
         .filter(|s| s.source != UsageSource::Unknown)
         .or_else(|| {
@@ -3180,7 +3157,7 @@ async fn agent_status() -> Vec<loopfleet_adapters::AgentStatus> {
 ///
 /// Each agent's snapshot is resolved by preference:
 ///
-/// 1. A **fresh adapter probe** ([`AgentAdapter::usage_snapshot`]). This is the
+/// 1. A **fresh adapter probe** ([`loopfleet_core::AgentAdapter::usage_snapshot`]). This is the
 ///    only source that reflects usage the app never saw — headroom spent by the
 ///    user's own terminal sessions, not just by runs launched here — so it wins
 ///    whenever it actually knows something. Adapters that cannot probe answer
@@ -3222,10 +3199,7 @@ async fn agent_usage(app: AppHandle) -> Result<Vec<UsageSnapshot>, String> {
         // The probes run in sequence, as they do in `discover_all`.
         // only `claude` spawns anything, and its probe is bounded by its own
         // timeout.
-        let probed = match build_adapter(spec.key) {
-            Some(adapter) => adapter.usage_snapshot(now).await.ok(),
-            None => None,
-        };
+        let probed = probe_usage(spec.key, now).await;
         let snapshot = probed
             .filter(|s| s.source != UsageSource::Unknown)
             .or_else(|| {
@@ -3261,10 +3235,7 @@ struct AgentUsageCheck {
 #[tauri::command]
 async fn check_agent_usage(agent: String, app: AppHandle) -> Result<AgentUsageCheck, String> {
     let now = now_ms();
-    let probed = match build_adapter(&agent) {
-        Some(adapter) => adapter.usage_snapshot(now).await.ok(),
-        None => None,
-    };
+    let probed = probe_usage(&agent, now).await;
     let stored = {
         let state = app.state::<AppState>();
         let conn = state.db.lock().map_err(|_| "database lock poisoned")?;
@@ -3281,17 +3252,6 @@ async fn check_agent_usage(agent: String, app: AppHandle) -> Result<AgentUsageCh
     let snapshot = publish_usage(&app, snapshot);
     let decision = launch_decision(Some(&snapshot), now, UsageThresholds::default());
     Ok(AgentUsageCheck { snapshot, decision })
-}
-
-/// Dispatch an agent by name. The loop stores the result as a `dyn` adapter.
-fn build_adapter(agent: &str) -> Option<Box<dyn AgentAdapter>> {
-    match agent {
-        "claude" => Some(Box::new(ClaudeAdapter)),
-        "codex" => Some(Box::new(CodexAdapter)),
-        "pi" => Some(Box::new(PiAdapter)),
-        "cursor" | "cursor-agent" => Some(Box::new(CursorAdapter)),
-        _ => None,
-    }
 }
 
 /// The `$HOME` paths that the agent CLIs use for configuration, cache, and sessions.

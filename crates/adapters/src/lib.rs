@@ -24,7 +24,10 @@ mod stub;
 pub use claude::ClaudeAdapter;
 pub use codex::CodexAdapter;
 pub use cursor::CursorAdapter;
-pub use discovery::{discover, discover_all, spec_for, AgentSpec, AgentStatus, KNOWN_AGENTS};
+pub use discovery::{
+    discover, discover_adapter, discover_all, probe_usage, spec_for, AgentSpec, AgentStatus,
+    KNOWN_AGENTS,
+};
 pub use pi::PiAdapter;
 pub use stub::StubAdapter;
 
