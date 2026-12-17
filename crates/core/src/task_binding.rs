@@ -83,63 +83,77 @@ pub fn resolve(
     stored_anchor: &str,
     stored_line_hint: Option<u32>,
 ) -> Option<Resolution> {
-    let by_position = stored_line_hint.and_then(|line| nearest_task(tasks, line));
-    let by_text = match_text(tasks, stored_anchor);
+    TaskResolver::new(tasks).resolve(stored_anchor, stored_line_hint)
+}
 
-    if let Some((task_index, kind)) = by_text {
-        return Some(Resolution {
-            task_index,
-            kind,
-            position_disagreed: by_position.is_some_and(|p| p != task_index),
-        });
+pub(crate) struct TaskResolver<'a> {
+    tasks: &'a [ParsedTask],
+    legacy: Option<Vec<String>>,
+}
+
+impl<'a> TaskResolver<'a> {
+    pub(crate) fn new(tasks: &'a [ParsedTask]) -> Self {
+        Self {
+            tasks,
+            legacy: None,
+        }
     }
-    by_position.map(|task_index| Resolution {
-        task_index,
-        kind: MatchKind::Position,
-        position_disagreed: false,
-    })
-}
 
-/// The text signal: the stored anchor as the task's current anchor, else as an
-/// older derivation of its text. Both text arms in one place, so "matches by
-/// text" has a single definition.
-fn match_text(tasks: &[ParsedTask], anchor: &str) -> Option<(usize, MatchKind)> {
-    match_exact(tasks, anchor)
-        .map(|i| (i, MatchKind::Exact))
-        .or_else(|| match_legacy_text(tasks, anchor).map(|i| (i, MatchKind::LegacyText)))
-}
+    pub(crate) fn resolve(
+        &mut self,
+        stored_anchor: &str,
+        stored_line_hint: Option<u32>,
+    ) -> Option<Resolution> {
+        let by_position = stored_line_hint.and_then(|line| nearest_task(self.tasks, line));
+        if let Some((task_index, kind)) = self.match_text(stored_anchor) {
+            return Some(Resolution {
+                task_index,
+                kind,
+                position_disagreed: by_position.is_some_and(|p| p != task_index),
+            });
+        }
+        by_position.map(|task_index| Resolution {
+            task_index,
+            kind: MatchKind::Position,
+            position_disagreed: false,
+        })
+    }
 
-/// The stored anchor is the task's current anchor.
-fn match_exact(tasks: &[ParsedTask], anchor: &str) -> Option<usize> {
-    tasks
-        .iter()
-        .position(|t| t.anchor.normalized_text == anchor)
+    fn match_text(&mut self, anchor: &str) -> Option<(usize, MatchKind)> {
+        if let Some(i) = self
+            .tasks
+            .iter()
+            .position(|t| t.anchor.normalized_text == anchor)
+        {
+            return Some((i, MatchKind::Exact));
+        }
+        let legacy = self.legacy.get_or_insert_with(|| {
+            self.tasks
+                .iter()
+                .map(|t| legacy_anchor_for(&t.text))
+                .collect()
+        });
+        let mut matches = legacy
+            .iter()
+            .enumerate()
+            .filter(|(_, text)| legacy_matches(anchor, text));
+        let (i, _) = matches.next()?;
+        matches
+            .next()
+            .is_none()
+            .then_some((i, MatchKind::LegacyText))
+    }
 }
 
 /// Whether `stored_anchor` is an older derivation of this task's text: the
 /// whole-text form, or a prefix of it (anchors stored before wrapped lines were
 /// joined held only a task's first physical line).
-///
-/// The single definition of "same task, older anchor" — callers that can see the
-/// whole task list should prefer [`resolve`], which also rejects ambiguity.
 pub fn is_legacy_form_of(stored_anchor: &str, task_text: &str) -> bool {
-    !stored_anchor.is_empty() && legacy_anchor_for(task_text).starts_with(stored_anchor)
+    legacy_matches(stored_anchor, &legacy_anchor_for(task_text))
 }
 
-/// The stored anchor is an older derivation of exactly one task's text.
-/// Ambiguity yields nothing — a guess here would attach a run's history to the
-/// wrong task, which is worse than losing it.
-fn match_legacy_text(tasks: &[ParsedTask], anchor: &str) -> Option<usize> {
-    let mut found = None;
-    for (i, t) in tasks.iter().enumerate() {
-        if is_legacy_form_of(anchor, &t.text) {
-            if found.is_some() {
-                return None;
-            }
-            found = Some(i);
-        }
-    }
-    found
+fn legacy_matches(anchor: &str, normalized_text: &str) -> bool {
+    !anchor.is_empty() && normalized_text.starts_with(anchor)
 }
 
 /// How far a task may have moved and still be recognized by position alone.
@@ -185,6 +199,21 @@ mod tests {
              - [ ] **Remove the gadget.**\n  Rationale two.\n",
         )
         .tasks
+    }
+
+    #[test]
+    fn resolves_mixed_run_history_against_one_plan() {
+        let tasks = plan();
+        let mut resolver = TaskResolver::new(&tasks);
+        assert!(resolver.resolve("no longer here", None).is_none());
+        let first = resolver.resolve("**add the widget", None).unwrap();
+        assert_eq!((first.task_index, first.kind), (0, MatchKind::LegacyText));
+        let exact = resolver.resolve("remove the gadget.", None).unwrap();
+        assert_eq!((exact.task_index, exact.kind), (1, MatchKind::Exact));
+        assert!(resolver.resolve("**", None).is_none());
+        let second = resolver.resolve("**remove the gadget", Some(2)).unwrap();
+        assert_eq!((second.task_index, second.kind), (1, MatchKind::LegacyText));
+        assert!(second.position_disagreed);
     }
 
     #[test]

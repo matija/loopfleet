@@ -194,12 +194,9 @@ pub fn plan_report(conn: &Connection, plan_id: &str) -> Result<PlanReport, Repor
     // agree on which runs belong to which task — including which anchors are
     // still offered a line hint at all.
     let mut bound: Vec<Vec<&loopfleet_store::RunSummary>> = vec![Vec::new(); parsed.tasks.len()];
+    let mut resolver = crate::task_binding::TaskResolver::new(&parsed.tasks);
     for s in &summaries {
-        if let Some(res) = crate::task_binding::resolve(
-            &parsed.tasks,
-            &s.task_anchor,
-            hints.get(&s.task_anchor).copied(),
-        ) {
+        if let Some(res) = resolver.resolve(&s.task_anchor, hints.get(&s.task_anchor).copied()) {
             bound[res.task_index].push(s);
         }
     }

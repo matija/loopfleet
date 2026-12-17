@@ -15,7 +15,7 @@ use loopfleet_store::{Connection, Project};
 use serde::Serialize;
 
 use crate::plan::{discover_plans, parse_plan, ParsedTask, PlanConvention};
-use crate::task_binding::{resolve as resolve_task_anchor, MatchKind};
+use crate::task_binding::{MatchKind, TaskResolver};
 use crate::task_status::{derive_status, TaskRun, TaskStatus};
 use crate::RunState;
 
@@ -167,15 +167,12 @@ pub fn plan_overview(conn: &Connection, project: &Project) -> Result<Vec<PlanVie
         let mut latest_runs = vec![None; parsed.tasks.len()];
         let mut unbound_runs = 0;
         let mut drifted_runs = 0;
+        let mut resolver = TaskResolver::new(&parsed.tasks);
         for r in &runs {
             let Some(state) = RunState::from_token(&r.status) else {
                 continue;
             };
-            match resolve_task_anchor(
-                &parsed.tasks,
-                &r.task_anchor,
-                hints.get(&r.task_anchor).copied(),
-            ) {
+            match resolver.resolve(&r.task_anchor, hints.get(&r.task_anchor).copied()) {
                 Some(res) => {
                     if res.kind != MatchKind::Exact || res.position_disagreed {
                         drifted_runs += 1;
