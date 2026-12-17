@@ -26,7 +26,8 @@ pub fn upsert_plan(
 ) -> rusqlite::Result<()> {
     conn.execute(
         "INSERT INTO plans (id, project_id, file_path) VALUES (?1, ?2, ?3)
-         ON CONFLICT(id) DO UPDATE SET file_path = excluded.file_path",
+         ON CONFLICT(id) DO UPDATE SET file_path = excluded.file_path
+         WHERE plans.file_path <> excluded.file_path",
         params![id, project_id, file_path],
     )?;
     Ok(())
@@ -68,10 +69,7 @@ pub fn project_id_for_plan(conn: &Connection, plan_id: &str) -> rusqlite::Result
 /// file and its line usable as binding evidence.
 ///
 /// Never deletes tasks that vanished from the file — a launched run may still
-/// reference one via its FK. A vanished row is not harmless, though, which is
-/// what `present`/`positional` are for: see [`mark_tasks_absent`] and
-/// [`revoke_positional_recovery`], and call them around a sync rather than
-/// relying on the upserts alone.
+/// reference one via its FK.
 pub fn upsert_task(
     conn: &Connection,
     plan_id: &str,
@@ -80,7 +78,7 @@ pub fn upsert_task(
     text: &str,
     checked: bool,
 ) -> rusqlite::Result<()> {
-    conn.execute(
+    conn.prepare_cached(
         "INSERT INTO tasks (plan_id, normalized_text, line_hint, text, checked, present, positional)
          VALUES (?1, ?2, ?3, ?4, ?5, 1, 1)
          ON CONFLICT(plan_id, normalized_text)
@@ -88,9 +86,14 @@ pub fn upsert_task(
                        text       = excluded.text,
                        checked    = excluded.checked,
                        present    = 1,
-                       positional = 1",
-        params![plan_id, normalized_text, line_hint, text, checked as i64],
-    )?;
+                       positional = 1
+         WHERE tasks.line_hint IS NOT excluded.line_hint
+            OR tasks.text <> excluded.text
+            OR tasks.checked <> excluded.checked
+            OR tasks.present <> 1
+            OR tasks.positional <> 1",
+    )?
+    .execute(params![plan_id, normalized_text, line_hint, text, checked])?;
     Ok(())
 }
 
@@ -106,31 +109,17 @@ pub fn present_task_anchors(conn: &Connection, plan_id: &str) -> rusqlite::Resul
     rows.collect()
 }
 
-/// Withdraw the positional signal from the plan's currently-present tasks,
-/// permanently.
-///
-/// Called at the moment a sync finds that nothing in the file survived from the
-/// last one: the plan at this path was replaced, so these tasks belong to a plan
-/// that no longer exists and their lines are not evidence about the new one. The
-/// flag is sticky by design — the alternative, re-deciding on every read, is
-/// what let a single run launched against the new plan resurrect the old plan's
-/// bindings.
-pub fn revoke_positional_recovery(conn: &Connection, plan_id: &str) -> rusqlite::Result<()> {
-    conn.execute(
-        "UPDATE tasks SET positional = 0 WHERE plan_id = ?1 AND present = 1",
-        params![plan_id],
-    )?;
-    Ok(())
-}
-
-/// Mark every task in the plan absent, to be re-marked present by the upserts
-/// that follow. Run once at the start of a sync so tasks that vanished from the
-/// file are known to have vanished.
-pub fn mark_tasks_absent(conn: &Connection, plan_id: &str) -> rusqlite::Result<()> {
-    conn.execute(
-        "UPDATE tasks SET present = 0 WHERE plan_id = ?1",
-        params![plan_id],
-    )?;
+pub fn mark_task_absent(
+    conn: &Connection,
+    plan_id: &str,
+    anchor: &str,
+    plan_replaced: bool,
+) -> rusqlite::Result<()> {
+    conn.prepare_cached(
+        "UPDATE tasks SET present = 0, positional = CASE WHEN ?3 THEN 0 ELSE positional END
+         WHERE plan_id = ?1 AND normalized_text = ?2",
+    )?
+    .execute(params![plan_id, anchor, plan_replaced])?;
     Ok(())
 }
 
@@ -250,7 +239,7 @@ pub fn rekey_plan(
 
 /// How many tasks are currently present in `plan_id` — the task count an
 /// archive confirmation shows. Rows a prior sync marked absent (see
-/// [`mark_tasks_absent`]) don't count: they belonged to the file's past
+/// [`mark_task_absent`]) don't count: they belonged to the file's past
 /// contents, not what a reader archiving it today would see.
 pub fn task_count_for_plan(conn: &Connection, plan_id: &str) -> rusqlite::Result<usize> {
     conn.query_row(
@@ -348,7 +337,9 @@ mod tests {
         upsert_task(&conn, &pid, "two", 2, "Two", false).unwrap();
         assert_eq!(task_count_for_plan(&conn, &pid).unwrap(), 2);
 
-        mark_tasks_absent(&conn, &pid).unwrap();
+        mark_task_absent(&conn, &pid, "one", false).unwrap();
+        assert_eq!(task_count_for_plan(&conn, &pid).unwrap(), 1);
+        mark_task_absent(&conn, &pid, "two", false).unwrap();
         assert_eq!(task_count_for_plan(&conn, &pid).unwrap(), 0);
     }
 

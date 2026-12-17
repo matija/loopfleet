@@ -14,7 +14,7 @@ use std::path::Path;
 use loopfleet_store::{Connection, Project};
 use serde::Serialize;
 
-use crate::plan::{discover_plans, parse_plan, PlanConvention};
+use crate::plan::{discover_plans, parse_plan, ParsedTask, PlanConvention};
 use crate::task_binding::{resolve as resolve_task_anchor, MatchKind};
 use crate::task_status::{derive_status, TaskRun, TaskStatus};
 use crate::RunState;
@@ -82,8 +82,6 @@ impl std::fmt::Display for OverviewError {
 
 impl std::error::Error for OverviewError {}
 
-/// Build the overview for `project`: one [`PlanView`] per discovered plan file
-/// (PRD convention → 0 or 1; folder convention → one per `.md`).
 /// Whether the plan file has been replaced rather than edited: tasks were synced
 /// from it before, it still holds tasks now, and not one of the previous ones
 /// survived.
@@ -93,7 +91,7 @@ impl std::error::Error for OverviewError {}
 /// a file that momentarily holds no tasks — a half-written save, a plan being
 /// restructured — and absence of tasks is not evidence that different ones
 /// arrived. Only a full turnover between two populated task sets counts.
-fn plan_was_replaced(previous: &HashSet<String>, now: &[crate::plan::ParsedTask]) -> bool {
+fn plan_was_replaced(previous: &HashSet<String>, now: &[ParsedTask]) -> bool {
     !previous.is_empty()
         && !now.is_empty()
         && !now
@@ -101,6 +99,47 @@ fn plan_was_replaced(previous: &HashSet<String>, now: &[crate::plan::ParsedTask]
             .any(|t| previous.contains(&t.anchor.normalized_text))
 }
 
+fn sync_plan(
+    conn: &Connection,
+    pid: &str,
+    project_id: &str,
+    file_path: &str,
+    tasks: &[ParsedTask],
+) -> rusqlite::Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    loopfleet_store::upsert_plan(&tx, pid, project_id, file_path)?;
+
+    // Decide, before the sync overwrites the evidence, whether this file is
+    // still the plan the stored tasks came from. Nothing surviving from the
+    // last sync means the plan at this path was replaced — the archive-and-
+    // start-the-next-one cycle a `prd`-convention project runs on — and the
+    // outgoing tasks' lines stop being evidence about anything, for good.
+    //
+    // The decision has to be made here, and it has to stick. It cannot be
+    // re-derived at read time from the runs, because the moment one run is
+    // launched against the new plan its anchor matches by text and any such
+    // test flips back, resurrecting every old binding.
+    let mut absent = loopfleet_store::present_task_anchors(&tx, pid)?;
+    let replaced = plan_was_replaced(&absent, tasks);
+    for task in tasks {
+        absent.remove(&task.anchor.normalized_text);
+        loopfleet_store::upsert_task(
+            &tx,
+            pid,
+            &task.anchor.normalized_text,
+            task.anchor.line_hint,
+            &task.text,
+            task.checked,
+        )?;
+    }
+    for anchor in absent {
+        loopfleet_store::mark_task_absent(&tx, pid, &anchor, replaced)?;
+    }
+    tx.commit()
+}
+
+/// Build the overview for `project`: one [`PlanView`] per discovered plan file
+/// (PRD convention → 0 or 1; folder convention → one per `.md`).
 pub fn plan_overview(conn: &Connection, project: &Project) -> Result<Vec<PlanView>, OverviewError> {
     let convention = PlanConvention::from_token(&project.plan_convention)
         .ok_or_else(|| OverviewError::UnknownConvention(project.plan_convention.clone()))?;
@@ -114,37 +153,8 @@ pub fn plan_overview(conn: &Connection, project: &Project) -> Result<Vec<PlanVie
         let parsed = parse_plan(&markdown);
 
         let pid = loopfleet_store::plan_id(&project.id, &file_path);
-        loopfleet_store::upsert_plan(conn, &pid, &project.id, &file_path)
+        sync_plan(conn, &pid, &project.id, &file_path, &parsed.tasks)
             .map_err(OverviewError::Store)?;
-
-        // Decide, before the sync overwrites the evidence, whether this file is
-        // still the plan the stored tasks came from. Nothing surviving from the
-        // last sync means the plan at this path was replaced — the archive-and-
-        // start-the-next-one cycle a `prd`-convention project runs on — and the
-        // outgoing tasks' lines stop being evidence about anything, for good.
-        //
-        // The decision has to be made here, and it has to stick. It cannot be
-        // re-derived at read time from the runs, because the moment one run is
-        // launched against the new plan its anchor matches by text and any such
-        // test flips back, resurrecting every old binding.
-        let previous = loopfleet_store::present_task_anchors(conn, &pid)
-            .map_err(OverviewError::Store)?;
-        if plan_was_replaced(&previous, &parsed.tasks) {
-            loopfleet_store::revoke_positional_recovery(conn, &pid)
-                .map_err(OverviewError::Store)?;
-        }
-        loopfleet_store::mark_tasks_absent(conn, &pid).map_err(OverviewError::Store)?;
-        for t in &parsed.tasks {
-            loopfleet_store::upsert_task(
-                conn,
-                &pid,
-                &t.anchor.normalized_text,
-                t.anchor.line_hint,
-                &t.text,
-                t.checked,
-            )
-            .map_err(OverviewError::Store)?;
-        }
 
         let runs = loopfleet_store::list_runs_for_plan(conn, &pid).map_err(OverviewError::Store)?;
         let hints = loopfleet_store::task_line_hints(conn, &pid).map_err(OverviewError::Store)?;
@@ -427,7 +437,9 @@ mod tests {
         loopfleet_store::insert_run(&conn, &run_row(&v.plan_id, "alpha", "completed")).unwrap();
         loopfleet_store::insert_run(&conn, &run_row(&v.plan_id, "beta", "running")).unwrap();
 
+        let changes = conn.total_changes();
         let views = plan_overview(&conn, &project).unwrap();
+        assert_eq!(conn.total_changes(), changes);
         let tasks = &views[0].tasks;
         let alpha = tasks.iter().find(|t| t.anchor == "alpha").unwrap();
         let beta = tasks.iter().find(|t| t.anchor == "beta").unwrap();
@@ -438,6 +450,72 @@ mod tests {
         assert_eq!(gamma.status, TaskStatus::Accepted);
         // gamma (implemented) still sinks below alpha/beta (not implemented).
         assert_eq!(tasks.last().unwrap().anchor, "gamma");
+    }
+
+    #[test]
+    fn sync_only_writes_changed_tasks() {
+        let conn = loopfleet_store::open(":memory:").unwrap();
+        let (project, dir) = project_with_prd(&conn, "- [ ] **One** old\n- [ ] Two\n- [ ] Three\n");
+        let pid = plan_overview(&conn, &project).unwrap().remove(0).plan_id;
+        let path = dir.path().join("PRD.md");
+        let changes = conn.total_changes();
+        std::fs::write(&path, "- [ ] **One** new\n- [ ] Two\n- [ ] Three\n").unwrap();
+        plan_overview(&conn, &project).unwrap();
+        assert_eq!(conn.total_changes() - changes, 1);
+        let one = loopfleet_store::load_task(&conn, &pid, "one")
+            .unwrap()
+            .unwrap();
+        assert_eq!(one.text, "**One** new");
+
+        std::fs::write(&path, "- [ ] **One** new\n- [x] Two\n").unwrap();
+        plan_overview(&conn, &project).unwrap();
+        assert_eq!(conn.total_changes() - changes, 3);
+        assert_eq!(
+            loopfleet_store::task_count_for_plan(&conn, &pid).unwrap(),
+            2
+        );
+        assert!(
+            loopfleet_store::load_task(&conn, &pid, "two")
+                .unwrap()
+                .unwrap()
+                .checked
+        );
+
+        std::fs::write(&path, "- [ ] **One** new\n- [x] Two\n- [ ] Three\n").unwrap();
+        plan_overview(&conn, &project).unwrap();
+        assert_eq!(conn.total_changes() - changes, 4);
+        assert_eq!(
+            loopfleet_store::task_count_for_plan(&conn, &pid).unwrap(),
+            3
+        );
+    }
+
+    #[test]
+    fn failed_sync_preserves_previous_tasks() {
+        let conn = loopfleet_store::open(":memory:").unwrap();
+        let (project, dir) = project_with_prd(&conn, "- [ ] One\n");
+        let pid = plan_overview(&conn, &project).unwrap().remove(0).plan_id;
+        conn.execute_batch(
+            "CREATE TRIGGER reject_removal BEFORE UPDATE OF present ON tasks
+             WHEN NEW.present = 0 BEGIN SELECT RAISE(ABORT, 'rejected'); END",
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("PRD.md"), "- [ ] Two\n").unwrap();
+        assert!(matches!(
+            plan_overview(&conn, &project),
+            Err(OverviewError::Store(_))
+        ));
+        assert_eq!(
+            loopfleet_store::present_task_anchors(&conn, &pid).unwrap(),
+            HashSet::from(["one".to_owned()])
+        );
+        assert_eq!(
+            loopfleet_store::task_line_hints(&conn, &pid).unwrap()["one"],
+            1
+        );
+        assert!(loopfleet_store::load_task(&conn, &pid, "two")
+            .unwrap()
+            .is_none());
     }
 
     #[test]
