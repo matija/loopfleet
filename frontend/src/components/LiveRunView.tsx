@@ -71,15 +71,17 @@ export function LiveRunView({
     pinnedRef.current = true;
     const un = onRunEvent((p) => {
       if (p.run_id !== run.runId) return;
-      setLastAt(Date.now());
+      const ts = Date.now();
+      setLastAt(ts);
       if (p.event.kind === "file_changed") {
         const path = p.event.path;
         setFiles((prev) => (prev.includes(path) ? prev : [...prev, path]));
       } else {
-        setEvents((prev) => currentMessageRows([
-          ...prev,
-          { seq: p.seq, ts: Date.now(), event: p.event },
-        ]));
+        const row = { seq: p.seq, ts, event: p.event };
+        setEvents((prev) => {
+          const rows = [...prev, row];
+          return row.event.kind === "user_message" ? currentMessageRows(rows) : rows;
+        });
       }
     });
     return () => {

@@ -1,5 +1,35 @@
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
-import { formatDuration } from "./DataGrid";
+import { currentMessageRows, DataGrid, formatDuration, type GridRow } from "./DataGrid";
+
+describe("event rows", () => {
+  it("replaces only the updated message and keeps its original position and time", () => {
+    const queued: GridRow = {
+      seq: 1, ts: 1000,
+      event: { kind: "user_message", id: "a", text: "Check", delivery: { kind: "queued" } },
+    };
+    const other: GridRow = { seq: 2, ts: null, event: { kind: "turn_started" } };
+    const delivered: GridRow = {
+      seq: 3, ts: 2000,
+      event: { kind: "user_message", id: "a", text: "Check", delivery: { kind: "delivered", pass: 1 } },
+    };
+
+    const rows = currentMessageRows([queued, other, delivered]);
+    expect(rows).toHaveLength(2);
+    expect(rows[0]).not.toBe(queued);
+    expect(rows[0]).toEqual({ ...queued, event: delivered.event });
+    expect(rows[1]).toBe(other);
+
+    const html = renderToStaticMarkup(createElement(DataGrid, { rows }));
+    expect(html).toContain("Delivered");
+    expect(html).not.toContain("Queued");
+    expect(html).toContain(new Date(1000).toLocaleTimeString([], {
+      hour: "2-digit", minute: "2-digit", second: "2-digit",
+    }));
+    expect(html).toContain('<span class="grid-null">—</span>');
+  });
+});
 
 describe("formatDuration", () => {
   it("renders sub-second spans in milliseconds", () => {

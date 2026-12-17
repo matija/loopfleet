@@ -7,6 +7,7 @@
 // the run timeline so the streamed and replayed logs share one vocabulary and
 // one layout.
 
+import { memo, useMemo } from "react";
 import type { NormalizedEvent } from "../types";
 import { DELIVERY_LABEL } from "../status";
 
@@ -109,17 +110,38 @@ export function eventDetail(e: NormalizedEvent): string {
   }
 }
 
-function formatTs(ts: number | null): string | null {
-  if (ts === null) return null;
-  const d = new Date(ts);
-  return d.toLocaleTimeString([], {
+const EventRow = memo(function EventRow({ row, clock }: { row: GridRow; clock: Intl.DateTimeFormat }) {
+  const pill = eventPill(row.event);
+  const detail = eventDetail(row.event);
+  return (
+    <div className="data-grid__row" role="row">
+      <span className="data-grid__cell data-grid__cell--type">
+        <span className={`grid-pill grid-pill--${pill.tone}`}>
+          {pill.label}
+        </span>
+      </span>
+      <span
+        className="data-grid__cell data-grid__cell--detail"
+        title={detail || undefined}
+      >
+        {row.event.kind === "user_message" && (
+          <strong>{DELIVERY_LABEL[row.event.delivery.kind]} · </strong>
+        )}
+        {detail ? detail : <span className="grid-null">—</span>}
+      </span>
+      <span className="data-grid__cell data-grid__cell--ts">
+        {row.ts === null ? <span className="grid-null">—</span> : clock.format(row.ts)}
+      </span>
+    </div>
+  );
+});
+
+export function DataGrid({ rows }: { rows: GridRow[] }) {
+  const clock = useMemo(() => new Intl.DateTimeFormat([], {
     hour: "2-digit",
     minute: "2-digit",
     second: "2-digit",
-  });
-}
-
-export function DataGrid({ rows }: { rows: GridRow[] }) {
+  }), []);
   return (
     <div className="data-grid" role="table" aria-label="Events">
       <div className="data-grid__row data-grid__row--head" role="row">
@@ -127,32 +149,7 @@ export function DataGrid({ rows }: { rows: GridRow[] }) {
         <span className="data-grid__cell data-grid__cell--detail">detail</span>
         <span className="data-grid__cell data-grid__cell--ts">ts</span>
       </div>
-      {rows.map((r) => {
-        const pill = eventPill(r.event);
-        const detail = eventDetail(r.event);
-        const ts = formatTs(r.ts);
-        return (
-          <div className="data-grid__row" role="row" key={r.seq}>
-            <span className="data-grid__cell data-grid__cell--type">
-              <span className={`grid-pill grid-pill--${pill.tone}`}>
-                {pill.label}
-              </span>
-            </span>
-            <span
-              className="data-grid__cell data-grid__cell--detail"
-              title={detail || undefined}
-            >
-              {r.event.kind === "user_message" && (
-                <strong>{DELIVERY_LABEL[r.event.delivery.kind]} · </strong>
-              )}
-              {detail ? detail : <span className="grid-null">—</span>}
-            </span>
-            <span className="data-grid__cell data-grid__cell--ts">
-              {ts ?? <span className="grid-null">—</span>}
-            </span>
-          </div>
-        );
-      })}
+      {rows.map((row) => <EventRow key={row.seq} row={row} clock={clock} />)}
     </div>
   );
 }

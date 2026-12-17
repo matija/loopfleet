@@ -240,13 +240,7 @@ export function RunTimeline({
                 <>
                   <div className="run-view__grid-scroll">
                     {iterations[page].events.length > 0 ? (
-                      <DataGrid
-                        rows={iterations[page].events.map((e) => ({
-                          seq: e.seq,
-                          ts: e.ts,
-                          event: e.event,
-                        }))}
-                      />
+                      <DataGrid rows={iterations[page].events} />
                     ) : (
                       <p className="timeline__no-diff">
                         No events this iteration.
