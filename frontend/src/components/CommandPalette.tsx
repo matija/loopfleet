@@ -22,7 +22,7 @@ import { fuzzyMatch } from "../fuzzy";
 import { SHORTCUTS, shortcutKeyGlyphs } from "../shortcuts";
 import type { PlanView as Plan, Project } from "../types";
 import { isActiveRun, RUN_STATUS_LABEL } from "../status";
-import type { ActiveRun } from "./RunDock";
+import type { ActiveRun } from "../runRegistry";
 import { TapComposer } from "./TapComposer";
 import { ChecklistIcon, ComposeIcon, FolderIcon, PlayIcon, SearchIcon, TrashIcon } from "./Icon";
 

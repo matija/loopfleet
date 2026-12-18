@@ -13,7 +13,7 @@ import type {
   RunStatusPayload,
   ScheduledLaunchCancelledPayload,
   ScheduledLaunchDroppedPayload,
-  ScheduledLaunchFiredPayload,
+  RunStartedPayload,
   ScheduledLaunchPayload,
   ScheduledResumeCancelledPayload,
   ScheduledResumePayload,
@@ -27,16 +27,12 @@ export function onRunEvent(
   return listen<RunEventPayload>("run_event", (e) => handler(e.payload));
 }
 
-/// Subscribe to run terminal-state updates. Fires once per run when it reaches
-/// `completed` / `failed` / `stopped`.
 export function onRunStatus(
   handler: (payload: RunStatusPayload) => void,
 ): Promise<UnlistenFn> {
   return listen<RunStatusPayload>("run_status", (e) => handler(e.payload));
 }
 
-/// Subscribe to a rate-limited run's re-run being scheduled — the resume time
-/// rides `resume_at` (RFC 3339).
 export function onScheduledResume(
   handler: (payload: ScheduledResumePayload) => void,
 ): Promise<UnlistenFn> {
@@ -65,12 +61,10 @@ export function onScheduledLaunch(
   );
 }
 
-/// Subscribe to a scheduled launch firing — the payload carries the run id it
-/// produced.
-export function onScheduledLaunchFired(
-  handler: (payload: ScheduledLaunchFiredPayload) => void,
+export function onRunStarted(
+  handler: (payload: RunStartedPayload) => void,
 ): Promise<UnlistenFn> {
-  return listen<ScheduledLaunchFiredPayload>("scheduled_launch_fired", (e) =>
+  return listen<RunStartedPayload>("run_started", (e) =>
     handler(e.payload),
   );
 }
@@ -141,4 +135,12 @@ export function onMenuAbout(handler: () => void): Promise<UnlistenFn> {
 /// owns at launch.
 export function onMenuCheckUpdates(handler: () => void): Promise<UnlistenFn> {
   return listen("menu_check_updates", () => handler());
+}
+
+export function onResumeFailed(handler: (payload: { run_id: string; reason: string }) => void) {
+  return listen<{ run_id: string; reason: string }>("resume_failed", (e) => handler(e.payload));
+}
+
+export function onAutoMerged(handler: (runId: string) => void) {
+  return listen<string>("auto_merged", (e) => handler(e.payload));
 }

@@ -9,7 +9,7 @@
 // collapsible patch) and the run-view header/status vocabulary. Consumes only
 // pre-existing commands: `compare_task` and `use_run`.
 
-import { useCallback, useEffect, useState } from "react";
+import { useEffect, useState } from "react";
 import { compareTask } from "../commands";
 import { normalizeDisplayText } from "../displayText";
 import type { CompareView as Compare, RunCompare } from "../types";
@@ -18,6 +18,7 @@ import { UseRun } from "./UseRun";
 import { isActiveRun, isMergedRun, RUN_STATUS_LABEL } from "../status";
 
 export function CompareView({
+  nonce,
   planId,
   taskAnchor,
   taskText,
@@ -25,6 +26,7 @@ export function CompareView({
   onAccepted,
   toolbarActions,
 }: {
+  nonce: number;
   planId: string;
   taskAnchor: string;
   taskText: string;
@@ -38,17 +40,19 @@ export function CompareView({
   const [compare, setCompare] = useState<Compare | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  const reload = useCallback(() => {
-    compareTask(planId, taskAnchor)
-      .then(setCompare)
-      .catch((e) => setError(String(e)));
-  }, [planId, taskAnchor]);
-
   useEffect(() => {
-    setCompare(null);
-    setError(null);
-    reload();
-  }, [reload]);
+    let obsolete = false;
+    compareTask(planId, taskAnchor)
+      .then((result) => {
+        if (obsolete) return;
+        setCompare(result);
+        setError(null);
+      })
+      .catch((e) => {
+        if (!obsolete) setError(String(e));
+      });
+    return () => { obsolete = true; };
+  }, [planId, taskAnchor, nonce]);
 
   return (
     <section className="run-view">

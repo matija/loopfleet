@@ -17,7 +17,8 @@ import {
   type ReactNode,
   type RefObject,
 } from "react";
-import type { Delivery, RunStatus } from "../types";
+import type { ActiveRun, PendingLaunch } from "../runRegistry";
+import type { RunStatus } from "../types";
 import { taskSummary } from "../displayText";
 import {
   RETRIES_EXHAUSTED_LABEL,
@@ -44,73 +45,6 @@ import {
 import { Popover } from "./Popover";
 import { Button } from "./Button";
 import { TapComposer } from "./TapComposer";
-
-/// One run tracked by the dock. Seeded at launch, its `status` updated from the
-/// `run_status` stream.
-export type ActiveRun = {
-  taps?: Record<string, Delivery>;
-  runId: string;
-  projectName: string;
-  taskText: string;
-  agent: string;
-  /// Model override the run was launched with, "" for the agent's own default.
-  model?: string;
-  /// The project + task this run is bound to — carried so a finished run can be
-  /// re-launched (e.g. retrying a rate-limited run). Optional so runs seeded from
-  /// sources without the identity still render; retry is gated on both being set.
-  projectId?: string;
-  taskAnchor?: string;
-  /// Max passes the loop was launched with. Optional so runs seeded from
-  /// sources without the count still render.
-  maxIterations?: number;
-  /// Epoch ms captured when the run was launched, so a running run can show how
-  /// long it has been going (session-scoped — runs don't survive a restart).
-  startedAt: number;
-  status: RunStatus;
-  unseen?: boolean;
-  /// Set on a `limit-reached` run when the backend has scheduled an automatic
-  /// re-run for it (`scheduled_resume`), carrying the epoch ms it fires at.
-  /// Cleared when the resume fires or is cancelled — App.tsx owns the timer.
-  pendingResume?: { resumeAt: number };
-  /// Whether the run has been accepted ("use this run" merged it into a
-  /// branch). Read from the run's detail once it reaches a terminal status —
-  /// `undefined` while the run is still active or its detail hasn't loaded.
-  accepted?: boolean;
-  /// Whether the run produced something to merge: at least one iteration has a
-  /// shadow ref. Read alongside `accepted` from the run's detail — `undefined`
-  /// until then, so "not known yet" stays distinct from "nothing to merge".
-  mergeable?: boolean;
-  /// Set on a `limit-reached` run when the backend's automatic resume chain hit
-  /// its attempt cap: no further re-run is coming, so the chip reads "retries
-  /// exhausted" instead of a resume time. Mutually exclusive with
-  /// `pendingResume` — exhaustion means nothing was scheduled.
-  resumeExhausted?: boolean;
-  /// Set on a run whose fired auto-merge attempt failed (`auto_merge_failed`),
-  /// carrying the backend's stated reason. The toast raised at the same time
-  /// auto-dismisses; this is the marker that survives so the failure isn't
-  /// missed. Cleared by merging the run another way ("use this run").
-  autoMergeFailed?: { reason: string };
-};
-
-/// A launch booked for later via `schedule_launch` (the "run when the limit
-/// resets" path), not yet fired — seeded from the `scheduled_launch` event
-/// (and re-seeded from the same event on a startup rearm), dropped from the
-/// dock once `scheduled_launch_fired`/`scheduled_launch_cancelled` lands.
-/// App.tsx owns resolving `projectName`/`taskText` from the payload's
-/// `plan_id`/`task_anchor` — the dock just renders what it's given.
-export type PendingLaunch = {
-  id: number;
-  projectName: string;
-  taskText: string;
-  /// Epoch ms the launch is booked to fire at.
-  launchAt: number;
-  /// What scheduled this launch — `"manual"` (the "run when the limit
-  /// resets" path) or `"auto_advance"` (autopilot chaining the plan's next
-  /// task after the current run finishes). Mirrors
-  /// `ScheduledLaunchPayload.origin`; drives the chip's icon/label and
-  /// whether the plan name is surfaced inline instead of only in the tooltip.
-  origin: string;
-};
 
 /// Live countdown to `target` (epoch ms), ticking once a second — the
 /// scheduled-launch counterpart to `Elapsed`. Floors at "now" rather than
@@ -282,7 +216,6 @@ export function worktreeBranch(runId: string): string {
 function RunChip({
   run: r,
   selected,
-  finishedAt,
   onOpen,
   onStop,
   onDismiss,
@@ -291,10 +224,6 @@ function RunChip({
 }: {
   run: ActiveRun;
   selected: boolean;
-  /// Epoch ms captured locally the moment the dock observed this run leave
-  /// an active status — there is no server-side "finished at" field, so this
-  /// is the closest available approximation.
-  finishedAt: number | undefined;
   onOpen: (runId: string) => void;
   onStop: (runId: string) => void;
   onDismiss: (runId: string) => void;
@@ -442,8 +371,8 @@ function RunChip({
             value={
               active ? (
                 <Elapsed startedAt={r.startedAt} />
-              ) : finishedAt !== undefined ? (
-                `Finished in ${formatDuration(finishedAt - r.startedAt)}`
+              ) : r.finishedAt !== undefined ? (
+                `Finished in ${formatDuration(r.finishedAt - r.startedAt)}`
               ) : (
                 RUN_STATUS_LABEL[r.status]
               )
@@ -556,19 +485,6 @@ export function RunDock({
   const idle = runs.length === 0 && pendingLaunches.length === 0;
   const effectiveCollapsed = collapsed || idle;
 
-  // No server-side "finished at" timestamp rides `ActiveRun` — this captures
-  // the moment the dock itself observes each run leave an active status, so
-  // the hover card can show a finished duration instead of just re-showing
-  // the status label.
-  const finishedAtRef = useRef<Map<string, number>>(new Map());
-  useEffect(() => {
-    for (const r of runs) {
-      if (!isActiveRun(r.status) && !finishedAtRef.current.has(r.runId)) {
-        finishedAtRef.current.set(r.runId, Date.now());
-      }
-    }
-  }, [runs]);
-
   return (
     <section
       className={`run-dock${effectiveCollapsed ? " run-dock--collapsed" : ""}`}
@@ -604,7 +520,6 @@ export function RunDock({
               key={r.runId}
               run={r}
               selected={r.runId === selectedRunId}
-              finishedAt={finishedAtRef.current.get(r.runId)}
               onOpen={onOpen}
               onStop={onStop}
               onDismiss={onDismiss}

@@ -10,13 +10,15 @@ import { createPortal } from "react-dom";
 import { planOverview } from "../commands";
 import type { PlanView as Plan } from "../types";
 import { CreatePrd } from "./CreatePrd";
-import { PlanView, type CompareTarget, type LaunchedRun } from "./PlanView";
+import type { ActiveRun } from "../runRegistry";
+import { PlanRuns, PlanView, type CompareTarget, type LaunchedRun } from "./PlanView";
 import { PrdView } from "./PrdView";
 import { SandboxOverrides } from "./SandboxOverrides";
 
 type Mode = "tasks" | "prd";
 
 export function PlanSurface({
+  runs,
   projectId,
   planNonce,
   onLaunch,
@@ -29,6 +31,7 @@ export function PlanSurface({
   pendingArchivePlanId,
   onPendingArchiveHandled,
 }: {
+  runs: ActiveRun[];
   projectId: string;
   planNonce: number;
   onPlanChanged: () => void;
@@ -56,12 +59,11 @@ export function PlanSurface({
   const [refresh, setRefresh] = useState(0);
   const [availability, setAvailability] = useState<{
     projectId: string;
-    planNonce: number;
     refresh: number;
     plans?: Plan[];
     error?: string;
   } | null>(null);
-  const current = availability?.projectId === projectId && availability.planNonce === planNonce && availability.refresh === refresh ? availability : null;
+  const current = availability?.projectId === projectId && availability.refresh === refresh ? availability : null;
 
   useEffect(() => {
     setMode("tasks");
@@ -69,13 +71,12 @@ export function PlanSurface({
 
   useEffect(() => {
     let obsolete = false;
-    setAvailability(null);
     planOverview(projectId)
       .then((plans) => {
-        if (!obsolete) setAvailability({ projectId, planNonce, refresh, plans });
+        if (!obsolete) setAvailability({ projectId, refresh, plans });
       })
       .catch((error) => {
-        if (!obsolete) setAvailability({ projectId, planNonce, refresh, error: String(error) });
+        if (!obsolete) setAvailability({ projectId, refresh, error: String(error) });
       });
     return () => { obsolete = true; };
   }, [projectId, planNonce, refresh]);
@@ -141,9 +142,9 @@ export function PlanSurface({
           <>
             <div role="tabpanel" id={`${tabId}-tasks-panel`} aria-labelledby={`${tabId}-tasks-tab`} hidden={mode !== "tasks"}>
               {mode === "tasks" && (
-                <>
+                <PlanRuns.Provider value={runs}>
                   <PlanView
-                    key={`${projectId}:${planNonce}`}
+                    key={projectId}
                     projectId={projectId}
                     initialPlans={current.plans}
                     onLaunch={onLaunch}
@@ -152,16 +153,19 @@ export function PlanSurface({
                     onOpenPrd={() => { setMode("prd"); tabs.current.prd?.focus(); }}
                   />
                   <SandboxOverrides projectId={projectId} />
-                </>
+                </PlanRuns.Provider>
               )}
             </div>
             <div role="tabpanel" id={`${tabId}-prd-panel`} aria-labelledby={`${tabId}-prd-tab`} hidden={mode !== "prd"}>
               {mode === "prd" && (
                 <PrdView
-                  key={`${projectId}:${planNonce}`}
+                  key={projectId}
                   projectId={projectId}
                   onError={onError}
-                  onPlanChanged={onPlanChanged}
+                  onPlanChanged={() => {
+                    setRefresh((value) => value + 1);
+                    onPlanChanged();
+                  }}
                   autoArchivePlanId={pendingArchivePlanId}
                   onAutoArchiveHandled={onPendingArchiveHandled}
                 />

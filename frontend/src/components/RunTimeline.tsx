@@ -17,7 +17,7 @@ import type {
   RunStatus,
   RunTimeline as Timeline,
 } from "../types";
-import type { ActiveRun } from "./RunDock";
+import type { ActiveRun } from "../runRegistry";
 import { currentMessageRows, DataGrid, formatDuration, GridFooter, rowsDuration } from "./DataGrid";
 import { RunSubtabs, type RunSubtab } from "./RunSubtabs";
 import { UseRun } from "./UseRun";
@@ -166,8 +166,11 @@ export function RunTimeline({
           <div className="run-view__limit-body">
             <span className="run-view__limit-head">Rate limit reached</span>
             <span className="run-view__limit-detail">
-              The agent hit its rate limit, so the run stopped early to wait it
-              out. {resetPhrase(limitResetAt(iterations))}
+              {run.pendingResume
+                ? `Automatic resume scheduled for ${new Date(run.pendingResume.resumeAt).toLocaleString()}.`
+                : run.resumeExhausted
+                  ? "Automatic retries are exhausted. Retry manually once the limit clears."
+                  : resetPhrase(limitResetAt(iterations))}
             </span>
           </div>
           {canRetry &&

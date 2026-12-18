@@ -9,7 +9,7 @@
 
 import { memo, useMemo } from "react";
 import type { NormalizedEvent } from "../types";
-import { DELIVERY_LABEL } from "../status";
+import { DELIVERY_LABEL, nextDelivery } from "../status";
 
 /// One grid row: the event's log position, its recorded/observed time (unix
 /// millis, or `null` when unknown — the live stream carries no persisted ts),
@@ -29,7 +29,10 @@ export function currentMessageRows<T extends GridRow>(rows: T[]): T[] {
       messages.set(row.event.id, result.length);
       result.push(row);
     } else {
-      result[index] = { ...result[index], event: row.event };
+      const previous = result[index].event;
+      if (previous.kind === "user_message" && nextDelivery(previous.delivery, row.event.delivery) === row.event.delivery) {
+        result[index] = { ...result[index], event: row.event };
+      }
     }
   }
   return result;

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { createContext, useContext, useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useAgentUsage } from "../agentUsage";
 import { agentCatalog, appSettings } from "../appData";
@@ -14,7 +14,7 @@ import {
 } from "../commands";
 import { normalizeDisplayText, taskSummary } from "../displayText";
 import { checkLaunch, launchButton, type LaunchState } from "../launchState";
-import { onRunStatus } from "../events";
+import type { ActiveRun } from "../runRegistry";
 import { preferredAgent, readLaunchPrefs, writeLaunchPrefs } from "../launchPrefs";
 import { isActiveRun, RUN_STATUS_LABEL, taskRunToResume } from "../status";
 import { useTaskExpanded } from "../taskExpand";
@@ -47,7 +47,6 @@ import { finishedRunTone, MetaRow, useHoverOpen, worktreeBranch } from "./RunDoc
 import type {
   AgentStatus,
   PlanView as Plan,
-  RunStatus,
   TaskStatus,
   TaskView,
 } from "../types";
@@ -329,20 +328,7 @@ function ContinuePlanButton({
   );
 }
 
-/// What the row knows about the most recent run it launched this session —
-/// enough to populate the metadata hover card. Not persisted; a fresh mount
-/// (e.g. reopening the plan) starts with none until the row launches again.
-type RowLastRun = {
-  runId: string;
-  agent: string;
-  model: string;
-  maxIterations: number;
-  startedAt: number;
-  status: RunStatus;
-  /// Set once the run leaves an active status — there's no server "finished
-  /// at" field, so this is the moment the row itself observed the change.
-  finishedAt?: number;
-};
+export const PlanRuns = createContext<ActiveRun[]>([]);
 
 function TaskRow({
   task,
@@ -366,7 +352,9 @@ function TaskRow({
   onCompare: (target: CompareTarget) => void;
 }) {
   const StatusIcon = task.failed_run_id ? AlertIcon : STATUS_ICON[task.status];
-  const [lastRun, setLastRun] = useState<RowLastRun | null>(null);
+  const [lastRunId, setLastRunId] = useState<string | null>(null);
+  const runs = useContext(PlanRuns);
+  const lastRun = lastRunId ? runs.find((run) => run.runId === lastRunId) ?? null : null;
   const rowRef = useRef<HTMLLIElement>(null);
   const { open, handlers, close } = useHoverOpen(400, rowRef);
   const cardRef = useRef<HTMLDivElement>(null);
@@ -390,28 +378,6 @@ function TaskRow({
   useEffect(() => () => clearTimeout(leaveTimer.current), []);
   useEffect(() => setComposerRunId(null), [lastRun?.runId, active]);
   const [expanded, toggleExpanded] = useTaskExpanded(`${planId}:${task.anchor}`);
-
-  // Track the launched run's terminal transition so the hover card can show
-  // a finished duration instead of freezing on "running".
-  useEffect(() => {
-    if (!lastRun) return;
-    const runId = lastRun.runId;
-    const unlisten = onRunStatus((p) => {
-      if (p.run_id !== runId) return;
-      setLastRun((prev) =>
-        prev && prev.runId === runId
-          ? {
-              ...prev,
-              status: p.status,
-              finishedAt: isActiveRun(p.status) ? undefined : Date.now(),
-            }
-          : prev,
-      );
-    });
-    return () => {
-      unlisten.then((f) => f());
-    };
-  }, [lastRun?.runId]);
 
   return (
     // tabIndex makes the row itself a keyboard stop so its rest-hidden actions
@@ -508,14 +474,7 @@ function TaskRow({
           agentsLoading={agentsLoading}
           onLaunched={onLaunched}
           onLaunch={(runId, agent, model, maxIterations) => {
-            setLastRun({
-              runId,
-              agent,
-              model,
-              maxIterations,
-              startedAt: Date.now(),
-              status: "running",
-            });
+            setLastRunId(runId);
             onLaunch({
               runId,
               repairOf: taskRunToResume(task),

@@ -99,3 +99,9 @@ export const DELIVERY_LABEL: Record<Delivery["kind"], string> = {
   delivered: "Delivered",
   unknown: "Unknown",
 };
+
+export function nextDelivery(previous: Delivery | undefined, incoming: Delivery): Delivery {
+  if (previous?.kind === "delivered") return previous;
+  if (previous?.kind === "queued" && incoming.kind !== "delivered") return previous;
+  return incoming;
+}

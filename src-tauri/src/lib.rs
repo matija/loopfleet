@@ -44,6 +44,7 @@ struct AppState {
     git: GitActor,
     data_dir: PathBuf,
     storage_lock: Arc<tokio::sync::RwLock<()>>,
+    merge_lock: tokio::sync::Mutex<()>,
     stops: Arc<Mutex<HashMap<String, watch::Sender<bool>>>>,
     taps: Arc<Mutex<HashMap<String, mpsc::Sender<Tap>>>>,
     edits: Arc<Mutex<HashMap<String, PendingEdit>>>,
@@ -81,6 +82,7 @@ struct RunEventPayload {
 /// its status and disable the Stop button.
 #[derive(Clone, serde::Serialize)]
 struct RunStatusPayload {
+    resume_exhausted: bool,
     run_id: String,
     status: String,
 }
@@ -89,8 +91,9 @@ struct RunStatusPayload {
 /// show when the original run will resume (and offer to cancel it).
 #[derive(Clone, serde::Serialize)]
 struct ScheduledResumePayload {
+    restored: Option<RunIdentity>,
     run_id: String,
-    resume_at: String,
+    resume_at: i64,
 }
 
 /// A previously scheduled re-run was cancelled before it fired.
@@ -114,24 +117,36 @@ struct ScheduledLaunchPayload {
     origin: String,
 }
 
-/// A scheduled launch fired, pushed with the run id it produced and enough of
-/// the launch's identity to describe that run on its own. The UI has no way to
-/// resolve a bare run id at the moment it starts — the run's own detail may not
-/// be readable yet — and the pending-launch chip this event replaces may not be
-/// there to borrow from (a schedule armed before a reload announces its fire
-/// without ever having announced itself), so what the launch already knows is
-/// carried here rather than looked up afterwards.
 #[derive(Clone, serde::Serialize)]
-struct ScheduledLaunchFiredPayload {
-    id: i64,
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum RunOrigin {
+    Manual,
+    Scheduled { id: i64 },
+    Resume { run_id: String, attempt: u32 },
+}
+
+#[derive(Clone, serde::Serialize)]
+struct RunStartedPayload {
     run_id: String,
-    plan_id: String,
-    /// Resolved alongside `plan_id` at emit time, so the UI can match the
-    /// fired run to a project without treating `plan_id` as a stand-in for it.
+    run: RunIdentity,
+    origin: RunOrigin,
+}
+
+#[derive(Clone, serde::Serialize)]
+struct RunIdentity {
     project_id: String,
+    repo_path: String,
     task_anchor: String,
+    task_text: String,
     agent: String,
+    model: Option<String>,
     max_iterations: u32,
+}
+
+#[derive(Clone, serde::Serialize)]
+struct ResumeFailedPayload {
+    run_id: String,
+    reason: String,
 }
 
 /// A previously scheduled launch was cancelled before it fired.
@@ -351,6 +366,7 @@ struct ProjectRemovedPayload {
 /// `delete_project` and emits `project_removed`.
 #[tauri::command]
 async fn remove_project(project_id: String, app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    let _guard = state.storage_lock.write().await;
     let repo_path = {
         let conn = state.db.lock().unwrap();
         let project = get_project(&conn, &project_id)?;
@@ -789,7 +805,6 @@ async fn cleanup_plan_edit(state: &AppState, edit_id: &str, repo: PathBuf, path:
 /// and its progress is persisted to the store (status, iterations, events) and
 /// streamed live to the UI (`run_event`/`run_status` Tauri events).
 #[tauri::command]
-#[allow(clippy::too_many_arguments)]
 async fn launch_run(
     project_id: String,
     plan_id: String,
@@ -798,10 +813,7 @@ async fn launch_run(
     model: Option<String>,
     max_iterations: u32,
     app: AppHandle,
-    state: State<'_, AppState>,
 ) -> Result<String, String> {
-    // The command is a thin wrapper over `spawn_run`, which owns clones of the
-    // shared state so a scheduled re-run (rate limits) can call it again.
     spawn_run(
         project_id,
         plan_id,
@@ -810,14 +822,7 @@ async fn launch_run(
         model,
         max_iterations,
         app,
-        state.db.clone(),
-        state.git.clone(),
-        state.data_dir.clone(),
-        state.stops.clone(),
-        state.taps.clone(),
-        state.unacknowledged_runs.clone(),
-        state.scheduled_resumes.clone(),
-        0,
+        RunOrigin::Manual,
         None,
     )
     .await
@@ -862,14 +867,7 @@ async fn repair_run(
         model,
         max_iterations,
         app,
-        state.db.clone(),
-        state.git.clone(),
-        state.data_dir.clone(),
-        state.stops.clone(),
-        state.taps.clone(),
-        state.unacknowledged_runs.clone(),
-        state.scheduled_resumes.clone(),
-        0,
+        RunOrigin::Manual,
         Some(run_id),
     )
     .await
@@ -928,14 +926,7 @@ async fn continue_plan(
         model.clone(),
         max_iterations,
         app,
-        state.db.clone(),
-        state.git.clone(),
-        state.data_dir.clone(),
-        state.stops.clone(),
-        state.taps.clone(),
-        state.unacknowledged_runs.clone(),
-        state.scheduled_resumes.clone(),
-        0,
+        RunOrigin::Manual,
         repair_of.clone(),
     )
     .await?;
@@ -951,11 +942,6 @@ async fn continue_plan(
     })
 }
 
-/// Cut a worktree, insert a run row, and drive the looping run in the background
-/// (see [`launch_run`]). Takes owned clones of the shared app state rather than a
-/// Tauri `State`, so it can be called both from the `launch_run` command and from
-/// a scheduled re-run after a rate limit. Returns a type-erased [`RunFuture`] so
-/// that self-rescheduling doesn't make the future infinitely sized.
 #[allow(clippy::too_many_arguments)]
 fn spawn_run(
     project_id: String,
@@ -965,18 +951,7 @@ fn spawn_run(
     model: Option<String>,
     max_iterations: u32,
     app: AppHandle,
-    db: Arc<Mutex<Connection>>,
-    git: GitActor,
-    data_dir: PathBuf,
-    stops: Arc<Mutex<HashMap<String, watch::Sender<bool>>>>,
-    taps: Arc<Mutex<HashMap<String, mpsc::Sender<Tap>>>>,
-    unacknowledged: Arc<AtomicI64>,
-    scheduled_resumes: Arc<Mutex<HashMap<String, tauri::async_runtime::JoinHandle<()>>>>,
-    // How many prior resumes led to this run: 0 for a fresh manual launch,
-    // otherwise the attempt number of the pending resume that spawned it.
-    // Carried forward (and capped at `MAX_RESUME_ATTEMPTS`) so a chain of
-    // rate-limited resumes for the same original run eventually gives up.
-    resume_attempt: u32,
+    origin: RunOrigin,
     repair_of: Option<String>,
 ) -> RunFuture {
     Box::pin(async move {
@@ -985,7 +960,14 @@ fn spawn_run(
     }
     let adapter = discover_adapter(&agent).await?;
 
-    let storage_lock = app.state::<AppState>().storage_lock.clone();
+    let state = app.state::<AppState>();
+    let db = state.db.clone();
+    let git = state.git.clone();
+    let data_dir = state.data_dir.clone();
+    let stops = state.stops.clone();
+    let taps = state.taps.clone();
+    let unacknowledged = state.unacknowledged_runs.clone();
+    let storage_lock = state.storage_lock.clone();
     let storage_guard = storage_lock.write().await;
 
     // Resolve the bound task's text and stable plan id. plan_overview also syncs
@@ -1108,7 +1090,7 @@ If no failure reason was recorded, inspect the partial work and diagnose the mis
     // Keep the launch inputs for a possible rate-limit re-run (`task_anchor` and
     // `agent` are moved into the run row just below).
     let rerun_plan_id = plan_id.clone();
-    let rerun = (project_id, task_anchor.clone(), agent.clone(), model.clone(), max_iterations);
+    let rerun_anchor = task_anchor.clone();
     // Rate limits are the agent's, not the run's, so the headroom snapshot this
     // run observes is filed under the agent name (see `record_agent_limit`).
     let ev_agent = agent.clone();
@@ -1158,26 +1140,23 @@ If no failure reason was recorded, inspect the partial work and diagnose the mis
     stops.lock().unwrap().insert(run_id.clone(), cancel_tx);
     taps.lock().unwrap().insert(run_id.clone(), tap_tx);
 
-    // Drive the loop off the command's response: it may run for minutes. Progress
-    // is persisted on the shared single-writer connection and streamed to the UI.
-    // The clones let the background task keep its own handles (and hand fresh ones
-    // to a scheduled re-run) while the outer future returns the run id now.
-    let db = db.clone();
-    let git = git.clone();
-    let stops = stops.clone();
-    let taps = taps.clone();
-    let unacknowledged = unacknowledged.clone();
-    let scheduled_resumes = scheduled_resumes.clone();
-    let sched = (
-        app.clone(),
-        db.clone(),
-        git.clone(),
-        data_dir.clone(),
-        stops.clone(),
-        taps.clone(),
-        unacknowledged.clone(),
-        scheduled_resumes.clone(),
-    );
+    let resume_attempt = match &origin {
+        RunOrigin::Resume { attempt, .. } => *attempt,
+        _ => 0,
+    };
+    let _ = app.emit("run_started", RunStartedPayload {
+        run_id: run_id.clone(),
+        run: RunIdentity {
+            project_id: project_id.clone(),
+            repo_path: project.repo_path,
+            task_anchor: rerun_anchor.clone(),
+            task_text: cfg.task_text.clone(),
+            agent: ev_agent.clone(),
+            model: model.clone(),
+            max_iterations,
+        },
+        origin,
+    });
     tauri::async_runtime::spawn(async move {
         // Watch the worktree for file changes (the app-sourced `FileChanged`
         // lane) and stream them alongside the agent's events. Polls git status
@@ -1215,7 +1194,7 @@ If no failure reason was recorded, inspect the partial work and diagnose the mis
         // under the same lock as the insert, so `last_insert_rowid` is that event.
         let offsets: Arc<Mutex<HashMap<u32, i64>>> = Arc::new(Mutex::new(HashMap::new()));
         let ev_offsets = offsets.clone();
-        let mut on_event = move |pass: u32, ev: &NormalizedEvent| {
+        let mut on_event = |pass: u32, ev: &NormalizedEvent| {
             // Every rate-limit notice refreshes this agent's headroom, not just
             // the one that ends the run: an agent can report a limit mid-pass
             // and carry on, and that observation is still the latest thing we
@@ -1265,6 +1244,7 @@ If no failure reason was recorded, inspect the partial work and diagnose the mis
         let _ = app.emit(
             "run_status",
             RunStatusPayload {
+                resume_exhausted: outcome.state == RunState::LimitReached && resume_attempt >= MAX_RESUME_ATTEMPTS,
                 run_id: cfg.run_id.clone(),
                 status: outcome.state.as_str().to_string(),
             },
@@ -1304,25 +1284,19 @@ If no failure reason was recorded, inspect the partial work and diagnose the mis
         if let AutoMergeDecision::Arm { delay_seconds } = decision {
             let auto_merge_run_id = cfg.run_id.clone();
             let auto_merge_db = db.clone();
-            let auto_merge_git = git.clone();
-            let auto_merge_data_dir = data_dir.clone();
-            let auto_merge_storage_lock = app.state::<AppState>().storage_lock.clone();
             let auto_merge_app = app.clone();
             let auto_advance_settings = settings.clone();
             let auto_merge_task_text = cfg.task_text.clone();
             tauri::async_runtime::spawn(async move {
                 tokio::time::sleep(std::time::Duration::from_secs(delay_seconds as u64)).await;
-                match merge_and_accept_run(
-                    &auto_merge_run_id,
-                    None,
-                    &auto_merge_db,
-                    &auto_merge_git,
-                    &auto_merge_data_dir,
-                    &auto_merge_storage_lock,
-                )
-                .await
-                {
+                let state = auto_merge_app.state::<AppState>();
+                match merge_and_accept_run(&auto_merge_run_id, None, &state).await {
                     Err(e) => {
+                        let accepted = loopfleet_store::run_metadata(&auto_merge_db.lock().unwrap(), &auto_merge_run_id)
+                            .ok().flatten().is_some_and(|run| run.accepted);
+                        if accepted {
+                            return;
+                        }
                         eprintln!("auto-merge failed for run {auto_merge_run_id}: {e}");
                         let _ = auto_merge_app.emit(
                             "auto_merge_failed",
@@ -1333,6 +1307,7 @@ If no failure reason was recorded, inspect the partial work and diagnose the mis
                         );
                     }
                     Ok(_) => {
+                        let _ = auto_merge_app.emit("auto_merged", &auto_merge_run_id);
                         // Auto-advance (Autopilot): once this run's branch is
                         // merged, queue the plan's next not-started task through
                         // the same `schedule_launch` a manual "schedule for
@@ -1455,68 +1430,27 @@ If no failure reason was recorded, inspect the partial work and diagnose the mis
             }
         }
 
-        // A run that ended limit-reached waits out the rate limit: if the agent
-        // gave a reset time still in the future, schedule a fresh re-run of the
-        // same task at that time. Persisted to `pending_resumes` (not just held
-        // in memory) so a crash or restart during the wait doesn't lose the
-        // schedule — `rearm_pending_resumes` re-creates this same in-memory
-        // task from that row at startup. No (or already-past) reset time means
-        // we can't know it is safe to retry, so we leave it for the user. Each
-        // resume in the chain bumps `resume_attempt`; past `MAX_RESUME_ATTEMPTS`
-        // we stop scheduling and leave the run for the user. A resumed run that
-        // ends in any other state never reaches here, so the count implicitly
-        // resets: the next time this task is launched (manually) it starts back
-        // at attempt 0.
-        let next_attempt = resume_attempt + 1;
-        if outcome.state == RunState::LimitReached && next_attempt <= MAX_RESUME_ATTEMPTS {
-            let buffer = resume_buffer(next_attempt);
-            if let Some(delay) = delay_until(outcome.reset_at.as_deref(), OffsetDateTime::now_utc(), buffer) {
-                let (app, db, git, data_dir, stops, taps, unacknowledged, scheduled_resumes) =
-                    sched;
-                let (project_id, task_anchor, agent, model, max_iterations) = rerun;
-                let resume_run_id = cfg.run_id.clone();
-                let resume_at = OffsetDateTime::now_utc() + delay;
-                let resume_at_millis = (resume_at.unix_timestamp_nanos() / 1_000_000) as i64;
-                if let Ok(conn) = db.lock() {
-                    let _ = loopfleet_store::insert_pending_resume(
-                        &conn,
-                        &loopfleet_store::NewPendingResume {
-                            run_id: resume_run_id.clone(),
-                            task_anchor: task_anchor.clone(),
-                            agent: agent.clone(),
-                            model: model.clone(),
-                            pass_count: max_iterations,
-                            resume_at: resume_at_millis,
-                            attempt: next_attempt,
-                        },
-                    );
+        if outcome.state == RunState::LimitReached && resume_attempt < MAX_RESUME_ATTEMPTS {
+            let attempt = resume_attempt + 1;
+            let now = OffsetDateTime::now_utc();
+            if let Some(delay) = delay_until(outcome.reset_at.as_deref(), now, resume_buffer(attempt)) {
+                let resume = loopfleet_store::NewPendingResume {
+                    run_id: cfg.run_id.clone(),
+                    task_anchor: rerun_anchor,
+                    agent: ev_agent,
+                    model,
+                    pass_count: max_iterations,
+                    resume_at: ((now + delay).unix_timestamp_nanos() / 1_000_000) as i64,
+                    attempt,
+                };
+                if let Err(e) = loopfleet_store::insert_pending_resume(&db.lock().unwrap(), &resume) {
+                    let _ = app.emit("resume_failed", ResumeFailedPayload {
+                        run_id: resume.run_id,
+                        reason: format!("Could not schedule automatic resume: {e}"),
+                    });
+                    return;
                 }
-                let _ = app.emit(
-                    "scheduled_resume",
-                    ScheduledResumePayload {
-                        run_id: resume_run_id.clone(),
-                        resume_at: resume_at
-                            .format(&Rfc3339)
-                            .unwrap_or_else(|_| resume_at.to_string()),
-                    },
-                );
-                let resumes_for_task = scheduled_resumes.clone();
-                let resume_db = db.clone();
-                let next_repair_of = repair_of.as_ref().map(|_| resume_run_id.clone());
-                let handle = tauri::async_runtime::spawn(async move {
-                    tokio::time::sleep(delay).await;
-                    let _ = spawn_run(
-                        project_id, rerun_plan_id, task_anchor, agent, model, max_iterations,
-                        app, db, git, data_dir, stops, taps, unacknowledged, resumes_for_task.clone(),
-                        next_attempt, next_repair_of,
-                    )
-                    .await;
-                    resumes_for_task.lock().unwrap().remove(&resume_run_id);
-                    if let Ok(conn) = resume_db.lock() {
-                        let _ = loopfleet_store::delete_pending_resume(&conn, &resume_run_id);
-                    }
-                });
-                scheduled_resumes.lock().unwrap().insert(cfg.run_id.clone(), handle);
+                arm_resume(&app, project_id, rerun_plan_id, repair_of.is_some(), resume, None);
             }
         }
     });
@@ -1525,16 +1459,53 @@ If no failure reason was recorded, inspect the partial work and diagnose the mis
     })
 }
 
-/// Re-create every persisted `pending_resumes` row as a live scheduled resume,
-/// called once at startup. A pending resume survives a crash or quit (unlike an
-/// active run, which `fail_interrupted_runs` gives up on) because it's already
-/// past its task and just waiting out a rate limit — so recovering it, rather
-/// than dropping it, is both safe and the whole point of persisting it. Each
-/// entry is re-armed through the same buffered `delay_until` path a live
-/// schedule uses: still in the future, it's slept out again (with the same
-/// safety buffer); already due, it fires right away. Either way the
-/// `scheduled_resume` event is re-emitted so the frontend's resume chip and
-/// Cancel action reattach exactly as if the wait had never been interrupted.
+fn deadline_delay(deadline_ms: i64, now: i64) -> std::time::Duration {
+    std::time::Duration::from_millis(deadline_ms.saturating_sub(now).max(0) as u64)
+}
+
+fn arm_resume(
+    app: &AppHandle,
+    project_id: String,
+    plan_id: String,
+    repair: bool,
+    resume: loopfleet_store::PendingResume,
+    restored: Option<RunIdentity>,
+) {
+    let state = app.state::<AppState>();
+    let run_id = resume.run_id.clone();
+    let task_app = app.clone();
+    let mut timers = state.scheduled_resumes.lock().unwrap();
+    if timers.contains_key(&run_id) {
+        return;
+    }
+    let handle = tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(deadline_delay(resume.resume_at, now_ms())).await;
+        let state = task_app.state::<AppState>();
+        if state.scheduled_resumes.lock().unwrap().remove(&resume.run_id).is_none() {
+            return;
+        }
+        let result = spawn_run(
+            project_id, plan_id, resume.task_anchor, resume.agent, resume.model,
+            resume.pass_count, task_app.clone(),
+            RunOrigin::Resume { run_id: resume.run_id.clone(), attempt: resume.attempt },
+            repair.then(|| resume.run_id.clone()),
+        ).await;
+        if let Err(e) = result {
+            let _ = task_app.emit("resume_failed", ResumeFailedPayload {
+                run_id: resume.run_id.clone(),
+                reason: format!("Automatic resume failed: {e}"),
+            });
+        }
+        let _ = loopfleet_store::delete_pending_resume(&state.db.lock().unwrap(), &resume.run_id);
+    });
+    timers.insert(run_id.clone(), handle);
+    let _ = app.emit("scheduled_resume", ScheduledResumePayload {
+        run_id,
+        resume_at: resume.resume_at,
+        restored,
+    });
+}
+
 fn rearm_pending_resumes(app: &AppHandle) {
     let state = app.state::<AppState>();
     let pending = {
@@ -1543,6 +1514,9 @@ fn rearm_pending_resumes(app: &AppHandle) {
     };
 
     for resume in pending {
+        if state.scheduled_resumes.lock().unwrap().contains_key(&resume.run_id) {
+            continue;
+        }
         let project_id = {
             let conn = state.db.lock().unwrap();
             loopfleet_store::project_id_for_run(&conn, &resume.run_id).unwrap_or(None)
@@ -1556,75 +1530,22 @@ fn rearm_pending_resumes(app: &AppHandle) {
             continue;
         };
 
-        let resume_at = OffsetDateTime::from_unix_timestamp(resume.resume_at / 1000)
-            .unwrap_or_else(|_| OffsetDateTime::now_utc());
-        let resume_at_str = resume_at
-            .format(&Rfc3339)
-            .unwrap_or_else(|_| resume_at.to_string());
-        let _ = app.emit(
-            "scheduled_resume",
-            ScheduledResumePayload {
-                run_id: resume.run_id.clone(),
-                resume_at: resume_at_str.clone(),
-            },
-        );
-
-        // Reuses `delay_until`, the same buffered wait a live rate-limit
-        // schedule computes (with the buffer for this row's attempt number):
-        // `Some(delay)` for a still-future resume_at, `None` once it's already
-        // due — which the loop below treats as "fire now".
-        let delay = delay_until(
-            Some(&resume_at_str),
-            OffsetDateTime::now_utc(),
-            resume_buffer(resume.attempt),
-        );
-
-        let db = state.db.clone();
-        let git = state.git.clone();
-        let data_dir = state.data_dir.clone();
-        let stops = state.stops.clone();
-        let taps = state.taps.clone();
-        let unacknowledged = state.unacknowledged_runs.clone();
-        let scheduled_resumes = state.scheduled_resumes.clone();
-        let resumes_for_task = scheduled_resumes.clone();
-        let resume_db = db.clone();
-        let app = app.clone();
-        let resume_run_id = resume.run_id.clone();
-        let task_anchor = resume.task_anchor.clone();
-        let agent = resume.agent.clone();
-        let model = resume.model.clone();
-        let max_iterations = resume.pass_count;
-        let attempt = resume.attempt;
-        let plan_id = {
-            let conn = db.lock().unwrap();
-            loopfleet_store::load_run(&conn, &resume_run_id).ok().flatten().map(|run| run.plan_id)
-        };
-        let Some(plan_id) = plan_id else { continue; };
-        let repair_of = {
-            let conn = db.lock().unwrap();
-            loopfleet_store::load_run(&conn, &resume_run_id).ok().flatten()
-                .and_then(|run| run.repair_of.map(|_| resume_run_id.clone()))
-        };
-
-        let handle = tauri::async_runtime::spawn(async move {
-            if let Some(delay) = delay {
-                tokio::time::sleep(delay).await;
-            }
-            let _ = spawn_run(
-                project_id, plan_id, task_anchor, agent, model, max_iterations,
-                app, db, git, data_dir, stops, taps, unacknowledged, resumes_for_task.clone(),
-                attempt, repair_of,
-            )
-            .await;
-            resumes_for_task.lock().unwrap().remove(&resume_run_id);
-            if let Ok(conn) = resume_db.lock() {
-                let _ = loopfleet_store::delete_pending_resume(&conn, &resume_run_id);
-            }
-        });
-        scheduled_resumes
-            .lock()
-            .unwrap()
-            .insert(resume.run_id.clone(), handle);
+        let run = loopfleet_store::load_run(&state.db.lock().unwrap(), &resume.run_id)
+            .ok().flatten();
+        if let Some(run) = run {
+            let task_text = loopfleet_store::load_task(&state.db.lock().unwrap(), &run.plan_id, &run.task_anchor)
+                .ok().flatten().map(|task| task.text).unwrap_or_else(|| run.task_anchor.clone());
+            let restored = RunIdentity {
+                project_id: project_id.clone(),
+                repo_path: run.repo_path,
+                task_anchor: run.task_anchor,
+                task_text,
+                agent: run.agent,
+                model: run.model,
+                max_iterations: run.max_iterations,
+            };
+            arm_resume(app, project_id, run.plan_id, run.repair_of.is_some(), resume, Some(restored));
+        }
     }
 }
 
@@ -2360,14 +2281,6 @@ fn schedule_launch(
         .unwrap_or(std::time::Duration::ZERO);
     arm_scheduled_launch(
         app,
-        state.db.clone(),
-        state.git.clone(),
-        state.data_dir.clone(),
-        state.stops.clone(),
-        state.taps.clone(),
-        state.unacknowledged_runs.clone(),
-        state.scheduled_resumes.clone(),
-        state.scheduled_launches.clone(),
         id,
         plan_id,
         task_anchor,
@@ -2448,14 +2361,6 @@ fn answer_autopilot_prompt(
 
     arm_scheduled_launch(
         app,
-        state.db.clone(),
-        state.git.clone(),
-        state.data_dir.clone(),
-        state.stops.clone(),
-        state.taps.clone(),
-        state.unacknowledged_runs.clone(),
-        state.scheduled_resumes.clone(),
-        state.scheduled_launches.clone(),
         launch.id,
         launch.plan_id,
         launch.task_anchor,
@@ -2470,217 +2375,119 @@ fn answer_autopilot_prompt(
     Ok(())
 }
 
-/// Spawn the sleep-then-launch task behind one scheduled launch and register
-/// its handle, so `cancel_scheduled_launch` can abort it before it fires.
-/// Shared by `schedule_launch` (a fresh schedule, `reschedule_count = 0`) and
-/// `rearm_scheduled_launches` (recovering one across a restart, carrying
-/// forward whatever count was persisted) — the only other difference between
-/// them is `delay`, computed relative to whenever each is called.
-///
-/// Before actually launching, the agent's usage is re-checked: the schedule
-/// may have been set minutes or hours ago, and the snapshot the UI last saw
-/// can be stale by the time it fires. If the agent is still exhausted and
-/// reports a reset time later than now, the launch is pushed back to that
-/// reset time instead — up to `MAX_LAUNCH_RESCHEDULES` times, after which the
-/// schedule is dropped and `scheduled_launch_dropped` is emitted so the UI can
-/// tell the user rather than let it vanish silently.
-///
-/// The project id is resolved fresh from `plan_id` right after waking up
-/// (rather than carried since scheduling) since a scheduled launch, unlike a
-/// run, has no project id of its own to remember — and the plan may no longer
-/// exist by firing time (e.g. deleted after the schedule was set); a missing
-/// plan resolves to `None` here and surfaces as the "plan no longer exists"
-/// drop below. The launch then runs through the exact same `spawn_run` path
-/// `launch_run` uses, as a fresh attempt (`resume_attempt = 0`) independent
-/// of any rate-limit resume chain; `spawn_run` re-validates the task anchor still resolves in the
-/// project's plans, the project is still attached, and the agent CLI is still
-/// installed. A missing plan or a `spawn_run` failure both drop the schedule
-/// and emit `scheduled_launch_dropped` with the reason, the same
-/// user-visible path used when reschedules run out, rather than launching
-/// nothing and leaving the "launching at…" indicator to vanish unexplained.
-/// The schedule row and this handle's entry are cleared once the launch
-/// either fires, is pushed back, or is dropped, since in every case there is
-/// nothing left for this armed wait to do.
+#[derive(Debug, PartialEq, Eq)]
+enum LaunchAction {
+    Fire,
+    Wait { until: i64, count: u32 },
+    Drop,
+}
+
+fn launch_action(exhausted: bool, reset: Option<i64>, now: i64, count: u32) -> LaunchAction {
+    match reset {
+        Some(until) if exhausted && until > now => {
+            if count >= MAX_LAUNCH_RESCHEDULES {
+                LaunchAction::Drop
+            } else {
+                LaunchAction::Wait { until, count: count + 1 }
+            }
+        }
+        _ => LaunchAction::Fire,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn arm_scheduled_launch(
     app: AppHandle,
-    db: Arc<Mutex<Connection>>,
-    git: GitActor,
-    data_dir: PathBuf,
-    stops: Arc<Mutex<HashMap<String, watch::Sender<bool>>>>,
-    taps: Arc<Mutex<HashMap<String, mpsc::Sender<Tap>>>>,
-    unacknowledged: Arc<AtomicI64>,
-    scheduled_resumes: Arc<Mutex<HashMap<String, tauri::async_runtime::JoinHandle<()>>>>,
-    scheduled_launches: Arc<Mutex<HashMap<i64, tauri::async_runtime::JoinHandle<()>>>>,
     id: i64,
     plan_id: String,
     task_anchor: String,
     agent: String,
     model: Option<String>,
     max_iterations: u32,
-    delay: std::time::Duration,
-    reschedule_count: u32,
+    mut delay: std::time::Duration,
+    mut reschedule_count: u32,
     origin: String,
 ) {
+    let state = app.state::<AppState>();
+    let scheduled_launches = state.scheduled_launches.clone();
     let launches_for_task = scheduled_launches.clone();
-    let launch_db = db.clone();
-    let spawn_db = db.clone();
-    let app_for_spawn = app.clone();
+    let launch_db = state.db.clone();
+    let mut timers = scheduled_launches.lock().unwrap();
+    if timers.contains_key(&id) {
+        return;
+    }
     let handle = tauri::async_runtime::spawn(async move {
-        tokio::time::sleep(delay).await;
-
-        let project_id = {
-            let conn = match launch_db.lock() {
-                Ok(c) => c,
-                Err(_) => return,
+        let project_id = loop {
+            tokio::time::sleep(delay).await;
+            let project_id = loopfleet_store::project_id_for_plan(&launch_db.lock().unwrap(), &plan_id)
+                .ok().flatten();
+            let Some(project_id) = project_id else {
+                break Err(format!("Scheduled launch of '{task_anchor}' failed: plan no longer exists"));
             };
-            loopfleet_store::project_id_for_plan(&conn, &plan_id)
-                .ok()
-                .flatten()
-        };
-
-        let snapshot = resolve_agent_usage(&launch_db, &agent).await;
-        let now = now_ms();
-        let still_exhausted = resolve_display(&snapshot, now, UsageThresholds::default())
-            == UsageDisplay::Exhausted;
-        let later_reset = snapshot.reset_at_ms.filter(|reset_at_ms| *reset_at_ms > now);
-
-        if still_exhausted {
-            if let Some(reset_at_ms) = later_reset {
-                let next_count = reschedule_count + 1;
-                if next_count <= MAX_LAUNCH_RESCHEDULES {
-                    if let Ok(conn) = launch_db.lock() {
-                        let _ = loopfleet_store::reschedule_launch(&conn, id, reset_at_ms, next_count);
+            let snapshot = resolve_agent_usage(&launch_db, &agent).await;
+            let now = now_ms();
+            let exhausted = resolve_display(&snapshot, now, UsageThresholds::default()) == UsageDisplay::Exhausted;
+            match launch_action(exhausted, snapshot.reset_at_ms, now, reschedule_count) {
+                LaunchAction::Fire => break Ok(project_id),
+                LaunchAction::Drop => break Err(format!(
+                    "{agent} is still rate-limited after {reschedule_count} reschedules. Launch manually once the limit clears."
+                )),
+                LaunchAction::Wait { until, count } => {
+                    let timers = launches_for_task.lock().unwrap();
+                    if !timers.contains_key(&id) {
+                        return;
                     }
-                    let reset_at = OffsetDateTime::from_unix_timestamp(reset_at_ms / 1000)
-                        .unwrap_or_else(|_| OffsetDateTime::now_utc());
-                    let _ = app.emit(
-                        "scheduled_launch",
-                        ScheduledLaunchPayload {
-                            id,
-                            plan_id: plan_id.clone(),
-                            project_id: project_id.clone().unwrap_or_default(),
-                            task_anchor: task_anchor.clone(),
-                            launch_at: reset_at.format(&Rfc3339).unwrap_or_else(|_| reset_at.to_string()),
-                            origin: origin.clone(),
-                        },
-                    );
-                    let next_delay = std::time::Duration::try_from(reset_at - OffsetDateTime::now_utc())
-                        .unwrap_or(std::time::Duration::ZERO);
-                    arm_scheduled_launch(
-                        app,
-                        db,
-                        git,
-                        data_dir,
-                        stops,
-                        taps,
-                        unacknowledged,
-                        scheduled_resumes,
-                        launches_for_task,
+                    let Ok(reset) = OffsetDateTime::from_unix_timestamp_nanos(i128::from(until) * 1_000_000) else {
+                        break Err(format!("Invalid reset time for {agent}"));
+                    };
+                    if let Err(e) = loopfleet_store::reschedule_launch(&launch_db.lock().unwrap(), id, until, count) {
+                        break Err(format!("Cannot reschedule '{task_anchor}': {e}"));
+                    }
+                    reschedule_count = count;
+                    delay = deadline_delay(until, now_ms());
+                    let _ = app.emit("scheduled_launch", ScheduledLaunchPayload {
                         id,
-                        plan_id,
-                        task_anchor,
-                        agent,
-                        model,
-                        max_iterations,
-                        next_delay,
-                        next_count,
-                        origin,
-                    );
-                    return;
+                        plan_id: plan_id.clone(),
+                        project_id,
+                        task_anchor: task_anchor.clone(),
+                        launch_at: reset.format(&Rfc3339).unwrap_or_else(|_| reset.to_string()),
+                        origin: origin.clone(),
+                    });
                 }
-
-                launches_for_task.lock().unwrap().remove(&id);
-                if let Ok(conn) = launch_db.lock() {
-                    let _ = loopfleet_store::delete_scheduled_launch(&conn, id);
-                }
-                let _ = app.emit(
-                    "scheduled_launch_dropped",
-                    ScheduledLaunchDroppedPayload {
-                        id,
-                        plan_id,
-                        task_anchor,
-                        reason: format!(
-                            "{agent} is still rate-limited after {next_count} reschedule(s); \
-                             this scheduled launch was dropped — launch it manually once it clears"
-                        ),
-                    },
-                );
-                return;
             }
+        };
+        if launches_for_task.lock().unwrap().remove(&id).is_none() {
+            return;
         }
-
-        // `spawn_run` re-validates the task anchor, the project's attachment,
-        // and the agent CLI's presence itself — all of which may have changed
-        // in the time between scheduling and firing. Either a missing plan
-        // (caught here) or a `spawn_run` failure (caught below) must drop the
-        // schedule with a visible reason rather than launch nothing and stay
-        // silent, since by this point there's no "launching at…" indicator
-        // left in the UI to explain the absence.
-        // Cloned before `spawn_run` consumes it, so the fired event can name
-        // the agent the run started with.
-        let fired_agent = agent.clone();
-        let fired_project_id = project_id.clone().unwrap_or_default();
         let launch_result = match project_id {
-            Some(project_id) => spawn_run(
+            Ok(project_id) => spawn_run(
                 project_id,
                 plan_id.clone(),
                 task_anchor.clone(),
                 agent,
                 model,
                 max_iterations,
-                app_for_spawn,
-                spawn_db,
-                git,
-                data_dir,
-                stops,
-                taps,
-                unacknowledged,
-                scheduled_resumes,
-                0,
+                app.clone(),
+                RunOrigin::Scheduled { id },
                 None,
             )
             .await
             .map_err(|e| format!("scheduled launch of '{task_anchor}' failed: {e}")),
-            None => Err(format!(
-                "scheduled launch of '{task_anchor}' failed: plan no longer exists"
-            )),
+            Err(reason) => Err(reason),
         };
 
-        match launch_result {
-            Ok(run_id) => {
-                let _ = app.emit(
-                    "scheduled_launch_fired",
-                    ScheduledLaunchFiredPayload {
-                        id,
-                        run_id,
-                        plan_id,
-                        project_id: fired_project_id,
-                        task_anchor,
-                        agent: fired_agent,
-                        max_iterations,
-                    },
-                );
-            }
-            Err(reason) => {
-                let _ = app.emit(
-                    "scheduled_launch_dropped",
-                    ScheduledLaunchDroppedPayload {
-                        id,
-                        plan_id,
-                        task_anchor,
-                        reason,
-                    },
-                );
-            }
+        if let Err(reason) = launch_result {
+            let _ = app.emit(
+                "scheduled_launch_dropped",
+                ScheduledLaunchDroppedPayload { id, plan_id, task_anchor, reason },
+            );
         }
 
-        launches_for_task.lock().unwrap().remove(&id);
         if let Ok(conn) = launch_db.lock() {
             let _ = loopfleet_store::delete_scheduled_launch(&conn, id);
         }
     });
-    scheduled_launches.lock().unwrap().insert(id, handle);
+    timers.insert(id, handle);
 }
 
 /// Re-create every persisted `scheduled_launches` row as a live scheduled
@@ -2708,12 +2515,15 @@ fn rearm_scheduled_launches(app: &AppHandle) {
     let mut stalled_autopilot_resumes = Vec::new();
 
     for launch in pending {
+        if state.scheduled_launches.lock().unwrap().contains_key(&launch.id) {
+            continue;
+        }
         if launch.origin == "auto_advance" {
             stalled_autopilot_resumes.push(launch);
             continue;
         }
 
-        let launch_at = OffsetDateTime::from_unix_timestamp(launch.launch_at / 1000)
+        let launch_at = OffsetDateTime::from_unix_timestamp_nanos(i128::from(launch.launch_at) * 1_000_000)
             .unwrap_or_else(|_| OffsetDateTime::now_utc());
         let launch_at_str = launch_at.format(&Rfc3339).unwrap_or_else(|_| launch_at.to_string());
 
@@ -2742,14 +2552,6 @@ fn rearm_scheduled_launches(app: &AppHandle) {
 
         arm_scheduled_launch(
             app.clone(),
-            state.db.clone(),
-            state.git.clone(),
-            state.data_dir.clone(),
-            state.stops.clone(),
-            state.taps.clone(),
-            state.unacknowledged_runs.clone(),
-            state.scheduled_resumes.clone(),
-            state.scheduled_launches.clone(),
             launch.id,
             launch.plan_id,
             launch.task_anchor,
@@ -2916,12 +2718,13 @@ struct UseRunResult {
 async fn merge_and_accept_run(
     run_id: &str,
     target_branch: Option<String>,
-    db: &Arc<Mutex<Connection>>,
-    git: &GitActor,
-    data_dir: &std::path::Path,
-    storage_lock: &tokio::sync::RwLock<()>,
+    state: &AppState,
 ) -> Result<UseRunResult, String> {
-    let _storage_guard = storage_lock.read().await;
+    let _merge = state.merge_lock.lock().await;
+    let _storage_guard = state.storage_lock.read().await;
+    let db = &state.db;
+    let git = &state.git;
+    let data_dir = &state.data_dir;
     let target = target_branch
         .map(|t| t.trim().to_string())
         .filter(|t| !t.is_empty());
@@ -3025,14 +2828,7 @@ async fn use_run(
     target_branch: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<UseRunResult, String> {
-    merge_and_accept_run(
-        &run_id,
-        target_branch,
-        &state.db,
-        &state.git,
-        &state.data_dir,
-        &state.storage_lock,
-    ).await
+    merge_and_accept_run(&run_id, target_branch, &state).await
 }
 
 /// Load one project by id.
@@ -3360,6 +3156,7 @@ pub fn run() {
                 db: db.clone(),
                 git: git.clone(),
                 data_dir: dir.clone(),
+                merge_lock: tokio::sync::Mutex::new(()),
                 storage_lock: Arc::new(tokio::sync::RwLock::new(())),
                 stops: Arc::new(Mutex::new(HashMap::new())),
                 taps: Arc::new(Mutex::new(HashMap::new())),
@@ -3374,6 +3171,8 @@ pub fn run() {
             // finished runs' on-disk footprint (worktree/profile/progress dir)
             // and any worktree directory with no run row at all. Then keep
             // sweeping hourly for the life of the app.
+            let (ready, dock) = tokio::sync::oneshot::channel();
+            app.once("dock-ready", move |_| { let _ = ready.send(()); });
             let sweep_git = git;
             let sweep_db = db;
             let sweep_dir = dir;
@@ -3425,6 +3224,7 @@ pub fn run() {
                 // mid-wait (see `rearm_pending_resumes`), so the resume chip
                 // and its Cancel action reappear exactly as they were before
                 // the restart.
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(5), dock).await;
                 rearm_pending_resumes(&app_handle);
                 // Same recovery for user-scheduled launches (see
                 // `rearm_scheduled_launches`).
@@ -3642,6 +3442,23 @@ mod tests {
         let now = OffsetDateTime::parse("2025-01-15T10:00:00Z", &Rfc3339).unwrap();
         let delay = delay_until(Some("2025-01-15T10:05:00Z"), now, resume_buffer(1)).unwrap();
         assert_eq!(delay, std::time::Duration::from_secs(300 + 60));
+    }
+
+    #[test]
+    fn scheduled_launch_waits_only_for_a_future_reset_and_caps_reschedules() {
+        assert_eq!(launch_action(false, Some(101), 100, 0), LaunchAction::Fire);
+        assert_eq!(launch_action(true, None, 100, 0), LaunchAction::Fire);
+        assert_eq!(launch_action(true, Some(100), 100, 0), LaunchAction::Fire);
+        assert_eq!(launch_action(true, Some(101), 100, 0), LaunchAction::Wait { until: 101, count: 1 });
+        assert_eq!(launch_action(true, Some(101), 100, MAX_LAUNCH_RESCHEDULES), LaunchAction::Drop);
+        assert_eq!(launch_action(false, None, 100, MAX_LAUNCH_RESCHEDULES), LaunchAction::Fire);
+    }
+
+    #[test]
+    fn persisted_resume_deadline_already_includes_the_buffer() {
+        assert_eq!(deadline_delay(65_125, 5_000).as_millis(), 60_125);
+        assert!(deadline_delay(65_125, 65_125).is_zero());
+        assert!(deadline_delay(65_125, 70_000).is_zero());
     }
 
     #[test]

@@ -367,16 +367,18 @@ export type RunEventPayload = {
 /// A run reaching a terminal state, pushed on the `run_status` Tauri event.
 /// `src-tauri::RunStatusPayload`.
 export type RunStatusPayload = {
+  resume_exhausted: boolean;
   run_id: string;
   status: RunStatus;
 };
 
 /// A rate-limited run's re-run has been scheduled, pushed on the
-/// `scheduled_resume` Tauri event. `resume_at` is RFC 3339.
+/// `scheduled_resume` Tauri event.
 /// `src-tauri::ScheduledResumePayload`.
 export type ScheduledResumePayload = {
+  restored: RunIdentity | null;
   run_id: string;
-  resume_at: string;
+  resume_at: number;
 };
 
 /// A previously scheduled re-run was cancelled before it fired, pushed on the
@@ -398,23 +400,23 @@ export type ScheduledLaunchPayload = {
   origin: string;
 };
 
-/// A scheduled launch fired, pushed on the `scheduled_launch_fired` Tauri
-/// event with the run id it produced and the launch's own identity, so the run
-/// can join the dock without depending on the pending-launch chip still being
-/// there or on the run's detail being readable yet.
-/// `src-tauri::ScheduledLaunchFiredPayload`.
-export type ScheduledLaunchFiredPayload = {
-  id: number;
-  run_id: string;
-  /// The project the launch was booked against and the plan task it ran —
-  /// the same identity a manual launch gives its run, which is what makes
-  /// retry available on it.
-  plan_id: string;
+export type RunIdentity = {
   project_id: string;
+  repo_path: string;
   task_anchor: string;
-  /// The agent the run started with and its pass cap.
+  task_text: string;
   agent: string;
+  model: string | null;
   max_iterations: number;
+};
+
+export type RunStartedPayload = {
+  run_id: string;
+  run: RunIdentity;
+  origin:
+    | { kind: "manual" }
+    | { kind: "scheduled"; id: number }
+    | { kind: "resume"; run_id: string; attempt: number };
 };
 
 /// A previously scheduled launch was cancelled before it fired, pushed on the

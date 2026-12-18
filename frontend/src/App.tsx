@@ -1,8 +1,10 @@
+import { emit } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   useCallback,
   useEffect,
   useRef,
+  useReducer,
   useState,
   type ComponentType,
 } from "react";
@@ -37,7 +39,9 @@ import {
   onScheduledLaunch,
   onScheduledLaunchCancelled,
   onScheduledLaunchDropped,
-  onScheduledLaunchFired,
+  onRunStarted,
+  onAutoMerged,
+  onResumeFailed,
   onScheduledResume,
   onScheduledResumeCancelled,
 } from "./events";
@@ -58,7 +62,8 @@ import type { CompareTarget, LaunchedRun } from "./components/PlanView";
 import { PlanSurface } from "./components/PlanSurface";
 import { PlanTree } from "./components/PlanTree";
 import { TaskTab } from "./components/TaskTab";
-import { RunDock, type ActiveRun, type PendingLaunch } from "./components/RunDock";
+import { emptyRegistry, runEntry, runRegistry, type ActiveRun } from "./runRegistry";
+import { RunDock } from "./components/RunDock";
 import { LiveRunView } from "./components/LiveRunView";
 import { RunTimeline } from "./components/RunTimeline";
 import { CompareView } from "./components/CompareView";
@@ -200,15 +205,7 @@ export default function App() {
   const { toasts, push: pushError, dismiss: dismissToast } = useToasts();
   const updater = useAppUpdater(pushError);
   const checkForUpdates = updater.checkNow;
-  // Session-scoped registry of launched runs (the global run surface). Runs do
-  // not survive a restart in v1, so this is complete for the session.
-  const [runs, setRuns] = useState<ActiveRun[]>([]);
-  // Launches booked for later via `scheduleLaunch` (the "run when the limit
-  // resets" path) that haven't fired yet. Unlike `runs`, these do survive a
-  // restart on the backend (`scheduled_launches` table); the startup rearm
-  // re-emits `scheduled_launch` for each persisted row, so this list is
-  // rebuilt from that same event rather than a dedicated list command.
-  const [pendingLaunches, setPendingLaunches] = useState<PendingLaunch[]>([]);
+  const [{ runs, pendingLaunches }, dispatch] = useReducer(runRegistry, emptyRegistry);
   // Bumped to force the plan overview to refetch after a run is accepted (its
   // derived TaskStatus changes).
   const [planNonce, setPlanNonce] = useState(0);
@@ -324,11 +321,7 @@ export default function App() {
   const refreshRunOutcome = useCallback((runId: string) => {
     runMetadata(runId)
       .then(({ accepted, mergeable }) => {
-        setRuns((prev) =>
-          prev.map((r) =>
-            r.runId === runId ? { ...r, accepted: r.accepted || accepted, mergeable } : r,
-          ),
-        );
+        dispatch({ type: "metadata", runId, accepted, mergeable });
       })
       .catch(() => {});
   }, []);
@@ -339,9 +332,7 @@ export default function App() {
   // refetches, since accepting a run changes what the plan shows. A failure is
   // an app-level command error, so it goes to the toast lane.
   const markRunAccepted = useCallback((runId: string) => {
-    setRuns((previous) => previous.map((run) => run.runId === runId
-      ? { ...run, accepted: true, autoMergeFailed: undefined }
-      : run));
+    dispatch({ type: "accepted", runId });
     setPlanNonce((n) => n + 1);
   }, []);
 
@@ -357,63 +348,85 @@ export default function App() {
     [pushError, markRunAccepted],
   );
 
+  const [resumePrompt, setResumePrompt] =
+    useState<AutopilotResumePromptPayload | null>(null);
+  const resumePromptAnchorRef = useRef<HTMLButtonElement | null>(null);
   useEffect(() => {
-    const un = onRunEvent((p) => {
-      const event = p.event;
-      if (event.kind !== "user_message") return;
-      setRuns((prev) => prev.map((r) => {
-        if (r.runId !== p.run_id) return r;
-        const previous = r.taps?.[event.id];
-        const delivery = previous?.kind === "delivered" || (previous?.kind === "queued" && event.delivery.kind !== "delivered") ? previous : event.delivery;
-        return { ...r, taps: { ...r.taps, [event.id]: delivery } };
-      }));
-    });
-    return () => { void un.then((f) => f()); };
-  }, []);
-
-  // Terminal-state updates for any run flow through the dock's registry. A run
-  // reaching a terminal status while it is not the open view is flagged
-  // `unseen` — the dock's attention marker — until acknowledged (see below).
-  // Reaching a terminal status is also when the run's outcome flags become
-  // readable, so the detail fetch above is kicked off from here.
-  useEffect(() => {
-    const un = onRunStatus((p) => {
-      setRuns((prev) =>
-        prev.map((r) =>
-          r.runId === p.run_id
-            ? {
-                ...r,
-                status: p.status,
-                unseen:
-                  !isActiveRun(p.status) &&
-                  openRunIdRef.current !== p.run_id,
-              }
-            : r,
-        ),
-      );
-      if (!isActiveRun(p.status)) {
-        refreshRunOutcome(p.run_id);
-        setPlanNonce((n) => n + 1);
-      }
-    });
+    const listeners = [
+      onRunStarted((p) => {
+        dispatch({
+          type: "started",
+          origin: p.origin,
+          run: runEntry(p.run_id, p.run, Date.now()),
+        });
+        setDockCollapsed(false);
+        if (p.origin.kind !== "manual") setPlanNonce((n) => n + 1);
+      }),
+      onRunEvent(({ run_id, event }) => {
+        if (event.kind === "user_message") dispatch({ type: "message", runId: run_id, message: event });
+      }),
+      onRunStatus((payload) => {
+        dispatch({ type: "status", payload, at: Date.now(), open: openRunIdRef.current === payload.run_id });
+        if (!isActiveRun(payload.status)) {
+          refreshRunOutcome(payload.run_id);
+          setPlanNonce((n) => n + 1);
+        }
+      }),
+      onAutoMerged(markRunAccepted),
+      onAutoMergeFailed(({ run_id, reason }) => {
+        dispatch({ type: "mergeFailed", runId: run_id, reason });
+        pushError(reason);
+      }),
+      onScheduledResume(({ run_id, resume_at, restored }) => {
+        dispatch({ type: "resume", runId: run_id, resumeAt: resume_at, restored });
+      }),
+      onScheduledResumeCancelled(({ run_id }) => dispatch({ type: "resume", runId: run_id })),
+      onResumeFailed(({ run_id, reason }) => {
+        dispatch({ type: "resume", runId: run_id });
+        pushError(reason);
+      }),
+      onScheduledLaunch((p) => {
+        dispatch({
+          type: "scheduled",
+          launch: {
+            id: p.id,
+            projectId: p.project_id,
+            taskText: p.task_anchor,
+            launchAt: Date.parse(p.launch_at),
+            origin: p.origin,
+          },
+        });
+        planOverview(p.project_id).then((plans) => {
+          const plan = plans.find((item) => item.plan_id === p.plan_id);
+          const task = plan?.tasks.find((item) => item.anchor === p.task_anchor);
+          if (task) dispatch({ type: "labeled", id: p.id, taskText: task.text });
+        }).catch(() => {});
+      }),
+      onScheduledLaunchCancelled(({ id }) => dispatch({ type: "unscheduled", id })),
+      onScheduledLaunchDropped(({ id, reason }) => {
+        dispatch({ type: "unscheduled", id });
+        pushError(reason);
+      }),
+      onAutopilotResumePrompt(setResumePrompt),
+    ];
+    let disposed = false;
+    void Promise.all(listeners).then(() => {
+      if (!disposed) return emit("dock-ready");
+    }).catch((e) => pushError(String(e)));
     return () => {
-      un.then((f) => f());
+      disposed = true;
+      for (const listener of listeners) void listener.then((unlisten) => unlisten());
     };
-  }, [refreshRunOutcome]);
+  }, [markRunAccepted, pushError, refreshRunOutcome]);
 
-  // Client-side timers that clear a run's `pendingResume` marker once its
-  // resume actually fires — there is no backend "fired" event, only the
-  // `resume_at` the schedule was set for, so we clear locally when that
-  // instant passes. Keyed by run id so a cancel (below) can also clear the
-  // matching timer instead of leaving it to fire on a since-cleared run.
-  const resumeTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(
-    new Map(),
+  const answerResumePrompt = useCallback(
+    (accept: boolean) => {
+      if (!resumePrompt) return;
+      setResumePrompt(null);
+      answerAutopilotPrompt(resumePrompt.scheduled_launch_id, accept).catch((e) => pushError(String(e)));
+    },
+    [resumePrompt, pushError],
   );
-  useEffect(() => {
-    return () => {
-      for (const t of resumeTimersRef.current.values()) clearTimeout(t);
-    };
-  }, []);
 
   // The two app-menu items the Rust side owns. Each only announces itself; what
   // it opens lives here, next to the state it touches.
@@ -430,224 +443,6 @@ export default function App() {
       void un.then((f) => f());
     };
   }, [checkForUpdates]);
-
-  // A rate-limited run's re-run has been scheduled: surface "resuming at…" on
-  // its dock chip until the resume fires or is cancelled.
-  useEffect(() => {
-    const un = onScheduledResume((p) => {
-      const resumeAtMs = new Date(p.resume_at).getTime();
-      setRuns((prev) =>
-        prev.map((r) =>
-          r.runId === p.run_id ? { ...r, pendingResume: { resumeAt: resumeAtMs } } : r,
-        ),
-      );
-      const existing = resumeTimersRef.current.get(p.run_id);
-      if (existing) clearTimeout(existing);
-      const delay = Math.max(0, resumeAtMs - Date.now());
-      const timer = setTimeout(() => {
-        resumeTimersRef.current.delete(p.run_id);
-        setRuns((prev) =>
-          prev.map((r) =>
-            r.runId === p.run_id ? { ...r, pendingResume: undefined } : r,
-          ),
-        );
-      }, delay);
-      resumeTimersRef.current.set(p.run_id, timer);
-    });
-    return () => {
-      un.then((f) => f());
-    };
-  }, []);
-
-  // A scheduled re-run was cancelled before it fired: drop its "resuming at…"
-  // marker and the local timer that would have cleared it anyway.
-  useEffect(() => {
-    const un = onScheduledResumeCancelled((p) => {
-      const existing = resumeTimersRef.current.get(p.run_id);
-      if (existing) {
-        clearTimeout(existing);
-        resumeTimersRef.current.delete(p.run_id);
-      }
-      setRuns((prev) =>
-        prev.map((r) =>
-          r.runId === p.run_id ? { ...r, pendingResume: undefined } : r,
-        ),
-      );
-    });
-    return () => {
-      un.then((f) => f());
-    };
-  }, []);
-
-  // A fired auto-merge attempt failed (dirty tree, conflict, etc.): the toast
-  // carries the backend's stated reason, but toasts auto-dismiss, so the
-  // reason also lands on the chip as `autoMergeFailed` — persisting until the
-  // run is merged another way — so it isn't missed once the toast clears.
-  useEffect(() => {
-    const un = onAutoMergeFailed((p) => {
-      pushError(p.reason);
-      setRuns((prev) =>
-        prev.map((r) =>
-          r.runId === p.run_id
-            ? { ...r, autoMergeFailed: { reason: p.reason } }
-            : r,
-        ),
-      );
-    });
-    return () => {
-      un.then((f) => f());
-    };
-  }, [pushError]);
-
-  // A scheduled launch found the agent still exhausted through every allowed
-  // reschedule and was dropped rather than fired: surface it so the user
-  // knows to launch the task manually once the limit clears.
-  useEffect(() => {
-    const un = onScheduledLaunchDropped((p) => {
-      pushError(p.reason);
-    });
-    return () => {
-      un.then((f) => f());
-    };
-  }, [pushError]);
-
-  // Latest `projects`/`pendingLaunches`, read from event handlers below that
-  // register once (`[]` deps) and would otherwise close over a stale value.
-  const projectsRef = useRef<Project[]>([]);
-  useEffect(() => {
-    projectsRef.current = projects;
-  }, [projects]);
-  const pendingLaunchesRef = useRef<PendingLaunch[]>([]);
-  useEffect(() => {
-    pendingLaunchesRef.current = pendingLaunches;
-  }, [pendingLaunches]);
-
-  // A launch was booked for later (fresh, or re-announced by the backend's
-  // startup rearm of a persisted schedule): resolve its project name and task
-  // text — the event payload carries the plan's `plan_id`/`task_anchor` plus
-  // its own `project_id` — and add it to the dock's pending-launch strip.
-  useEffect(() => {
-    const un = onScheduledLaunch((p) => {
-      const launchAt = new Date(p.launch_at).getTime();
-      const project = projectsRef.current.find((x) => x.id === p.project_id);
-      const projectName = project ? repoName(project.repo_path) : p.project_id;
-      setPendingLaunches((prev) =>
-        prev.some((x) => x.id === p.id)
-          ? prev
-          : [
-              ...prev,
-              {
-                id: p.id,
-                projectName,
-                taskText: p.task_anchor,
-                launchAt,
-                origin: p.origin,
-              },
-            ],
-      );
-      planOverview(p.plan_id)
-        .then((plans) => {
-          for (const plan of plans) {
-            const task = plan.tasks.find((t) => t.anchor === p.task_anchor);
-            if (task) {
-              setPendingLaunches((prev) =>
-                prev.map((x) => (x.id === p.id ? { ...x, taskText: task.text } : x)),
-              );
-              break;
-            }
-          }
-        })
-        .catch(() => {
-          // Plan may no longer be readable (deleted file, etc.) — the chip
-          // just keeps showing the raw task anchor as its label.
-        });
-    });
-    return () => {
-      un.then((f) => f());
-    };
-  }, []);
-
-  // A scheduled launch fired: hand the run it produced to the dock, drop the
-  // pending-launch chip it replaces, and force the dock open so the swap from
-  // "Scheduled" chip to running chip is visible. The event now carries the
-  // launch's own identity (project, task, agent, pass cap), so the run joins
-  // the dock fully described without a follow-up detail fetch — which could
-  // not have answered at this point anyway, the run having only just started.
-  // The pending chip is still preferred for the two labels it may have
-  // resolved further than the payload can: its project name, and the plan
-  // task's text where the payload has only the anchor.
-  //
-  // No toast here: `pushError`/`Toasts` is the command-error surface (⚠ icon,
-  // assertive aria-live) and a launch firing on schedule isn't an error — the
-  // dock swap below, plus the forced un-collapse, already says "it fired."
-  useEffect(() => {
-    const un = onScheduledLaunchFired((p) => {
-      const entry = pendingLaunchesRef.current.find((x) => x.id === p.id);
-      const project = projectsRef.current.find((x) => x.id === p.project_id);
-      const projectName =
-        entry?.projectName ?? (project ? repoName(project.repo_path) : p.project_id);
-      const taskText = entry?.taskText ?? p.task_anchor;
-      setRuns((prev) =>
-        prev.some((r) => r.runId === p.run_id)
-          ? prev
-          : [
-              {
-                runId: p.run_id,
-                projectName,
-                taskText,
-                agent: p.agent,
-                maxIterations: p.max_iterations,
-                startedAt: Date.now(),
-                status: "running",
-                projectId: p.project_id,
-                taskAnchor: p.task_anchor,
-              },
-              ...prev,
-            ],
-      );
-      setDockCollapsed(false);
-      setPendingLaunches((prev) => prev.filter((x) => x.id !== p.id));
-    });
-    return () => {
-      un.then((f) => f());
-    };
-  }, [pushError]);
-
-  // A pending launch was cancelled (either from the dock or elsewhere) before
-  // it fired: drop its chip.
-  useEffect(() => {
-    const un = onScheduledLaunchCancelled((p) => {
-      setPendingLaunches((prev) => prev.filter((x) => x.id !== p.id));
-    });
-    return () => {
-      un.then((f) => f());
-    };
-  }, []);
-
-  // A stalled auto-advance chain was recovered on startup and needs the user
-  // to say whether to resume it. Fires at most once per restart (per the
-  // oldest un-armed recovered launch), so a single slot is enough.
-  const [resumePrompt, setResumePrompt] =
-    useState<AutopilotResumePromptPayload | null>(null);
-  const resumePromptAnchorRef = useRef<HTMLButtonElement | null>(null);
-  useEffect(() => {
-    const un = onAutopilotResumePrompt((p) => setResumePrompt(p));
-    return () => {
-      un.then((f) => f());
-    };
-  }, []);
-  const answerResumePrompt = useCallback(
-    (accept: boolean) => {
-      setResumePrompt((prompt) => {
-        if (!prompt) return prompt;
-        answerAutopilotPrompt(prompt.scheduled_launch_id, accept).catch((e) =>
-          pushError(String(e)),
-        );
-        return null;
-      });
-    },
-    [pushError],
-  );
 
   useEffect(() => {
     function onFocus() {
@@ -748,9 +543,7 @@ export default function App() {
   // OS-level dock badge/attention signal). Shared by the dock and the ⌘K palette.
   const openRun = useCallback((runId: string) => {
     setView({ kind: "run", runId });
-    setRuns((prev) =>
-      prev.map((r) => (r.runId === runId && r.unseen ? { ...r, unseen: false } : r)),
-    );
+    dispatch({ type: "seen", runId });
     acknowledgeRuns().catch(() => {});
   }, []);
 
@@ -770,8 +563,10 @@ export default function App() {
   const onLaunch = useCallback(
     (run: LaunchedRun) => {
       const projectName = run.projectName ?? (selected ? repoName(selected.repo_path) : "project");
-      setRuns((prev) => [
-        {
+      dispatch({
+        type: "started",
+        origin: { kind: "manual" },
+        run: {
           runId: run.runId,
           projectName,
           taskText: run.taskText,
@@ -783,8 +578,7 @@ export default function App() {
           projectId: run.projectId ?? selected?.id,
           taskAnchor: run.taskAnchor,
         },
-        ...prev,
-      ]);
+      });
       setDockCollapsed(false);
       if (run.repairOf) {
         setPlanNonce((n) => n + 1);
@@ -812,28 +606,22 @@ export default function App() {
           model: run.model,
           maxIterations,
         });
-        setRuns((prev) => [
-          {
-            runId,
-            projectName: run.projectName,
-            taskText: run.taskText,
-            agent: run.agent,
-            model: run.model,
-            maxIterations,
-            startedAt: Date.now(),
-            status: "running",
-            projectId: run.projectId,
-            taskAnchor: run.taskAnchor,
-          },
-          ...prev,
-        ]);
-        setDockCollapsed(false);
+        onLaunch({
+          runId,
+          projectName: run.projectName,
+          taskText: run.taskText,
+          agent: run.agent,
+          model: run.model ?? "",
+          maxIterations,
+          projectId: run.projectId,
+          taskAnchor: run.taskAnchor,
+        });
         openRun(runId);
       } catch (e) {
         pushError(String(e));
       }
     },
-    [openRun, pushError],
+    [onLaunch, openRun, pushError],
   );
 
   // Selecting a project opens its plan in the main pane.
@@ -872,6 +660,7 @@ export default function App() {
     try {
       await removeProject(removeTarget.id);
       const removedId = removeTarget.id;
+      dispatch({ type: "removedProject", projectId: removedId });
       setProjects((prev) => prev.filter((p) => p.id !== removedId));
       setSelectedId((cur) => (cur === removedId ? null : cur));
       if (readLastProject() === removedId) clearLastProject();
@@ -960,7 +749,10 @@ export default function App() {
       dock={
         <RunDock
           runs={runs}
-          pendingLaunches={pendingLaunches}
+          pendingLaunches={pendingLaunches.map((launch) => {
+            const project = projects.find((item) => item.id === launch.projectId);
+            return { ...launch, projectName: project ? repoName(project.repo_path) : launch.projectId };
+          })}
           selectedRunId={selectedRunId}
           collapsed={dockCollapsed}
           onOpen={openRun}
@@ -968,7 +760,7 @@ export default function App() {
             stopRun(id).catch((e) => pushError(String(e)));
           }}
           onDismiss={(id) => {
-            setRuns((prev) => prev.filter((r) => r.runId !== id));
+            dispatch({ type: "dismissed", runId: id });
             if (view.kind === "run" && view.runId === id) goBack();
           }}
           onCancelResume={(id) => {
@@ -1355,6 +1147,7 @@ export default function App() {
           />
         ) : view.kind === "compare" ? (
           <CompareView
+            nonce={planNonce}
             key={`compare:${view.planId}:${view.taskAnchor}`}
             planId={view.planId}
             taskAnchor={view.taskAnchor}
@@ -1386,6 +1179,7 @@ export default function App() {
           />
         ) : view.kind === "plan" ? (
           <PlanSurface
+            runs={runs}
             onOpenAgentSettings={() => openSettings("agents")}
             projectId={view.projectId}
             planNonce={planNonce}

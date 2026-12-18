@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { crumbsFor } from "./App";
 import { taskSummary } from "./displayText";
 import { FolderIcon, PlayIcon, DiffIcon } from "./components/Icon";
-import type { ActiveRun } from "./components/RunDock";
+import type { ActiveRun } from "./runRegistry";
 import type { Project } from "./types";
 
 const project: Project = {

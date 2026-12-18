@@ -22,7 +22,7 @@ import { Elapsed } from "./Elapsed";
 import { currentMessageRows, DataGrid, formatDuration, rowsDuration, GridFooter, type GridRow } from "./DataGrid";
 import { RunSubtabs, type RunSubtab } from "./RunSubtabs";
 import { FilesIcon, PlayIcon, SquareIcon } from "./Icon";
-import type { ActiveRun } from "./RunDock";
+import type { ActiveRun } from "../runRegistry";
 
 export function LiveRunView({
   run,

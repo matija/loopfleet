@@ -2,7 +2,7 @@ import { useRef, useState, type RefObject } from "react";
 import { tapRun } from "../commands";
 import { Button } from "./Button";
 import { Popover } from "./Popover";
-import type { ActiveRun } from "./RunDock";
+import type { ActiveRun } from "../runRegistry";
 
 export const isValidTapMessage = (text: string): boolean => text.trim() !== "";
 

@@ -4,22 +4,7 @@
 
 use rusqlite::{params, Connection};
 
-/// A resume to schedule for a run.
-#[derive(Debug, Clone)]
-pub struct NewPendingResume {
-    /// The original run's id (`runs.id`) that is being resumed.
-    pub run_id: String,
-    pub task_anchor: String,
-    pub agent: String,
-    /// The model override the original run was launched with, if any; carried
-    /// forward so the resumed pass keeps it.
-    pub model: Option<String>,
-    pub pass_count: u32,
-    /// When the resume should fire, unix millis.
-    pub resume_at: i64,
-    /// Which resume attempt this is (1 = first resume).
-    pub attempt: u32,
-}
+pub type NewPendingResume = PendingResume;
 
 /// Schedule a resume. A run may only have one pending resume at a time; the
 /// caller deletes any existing one first (or relies on `run_id`'s FK cascade
