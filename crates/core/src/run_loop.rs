@@ -86,6 +86,14 @@ pub struct LoopOutcome {
     pub reset_at: Option<String>,
 }
 
+enum PassOutcome {
+    Retry,
+    RateLimited(Option<String>),
+    Verified,
+    Blocked,
+    Stopped,
+}
+
 /// Drive `adapter` through up to `cfg.max_iterations` passes against one task.
 ///
 /// Sending `true` on `cancel` requests a stop: the run ends in
@@ -188,12 +196,7 @@ pub async fn run_loop(
         // Drain the pass. The stream ends on `Ended`/`Failed` or when the
         // adapter's child exits. A mid-pass stop breaks out and drops the handle
         // below, which the adapter honors by SIGTERMing the agent's group.
-        let mut cancelled = false;
-        // The most recent rate-limit notice seen this pass, if any. `Some(inner)`
-        // means the agent hit a limit (`inner` = its reported reset time, which
-        // may itself be `None`); the run ends limit-reached if the pass doesn't
-        // otherwise complete or get cancelled.
-        let mut rate_limited: Option<Option<String>> = None;
+        let mut outcome = PassOutcome::Retry;
         let mut acknowledgements: Vec<(
             Tap,
             oneshot::Receiver<Result<(), crate::adapter::AdapterError>>,
@@ -202,12 +205,12 @@ pub async fn run_loop(
             tokio::select! {
                 event = handle.events.recv() => match event {
                     _ if *cancel.borrow() || cancel.has_changed().is_err() => {
-                        cancelled = true;
+                        outcome = PassOutcome::Stopped;
                         break;
                     }
                     Some(event) => {
                         if let NormalizedEvent::RateLimited { reset_at, .. } = &event {
-                            rate_limited = Some(reset_at.clone());
+                            outcome = PassOutcome::RateLimited(reset_at.clone());
                         }
                         on_event(n, &event);
                     }
@@ -215,7 +218,7 @@ pub async fn run_loop(
                 },
                 Some(tap) = taps.recv() => {
                     if *cancel.borrow() || cancel.has_changed().is_err() {
-                        cancelled = true;
+                        outcome = PassOutcome::Stopped;
                         break;
                     }
                     let mut delivery = tap::route(adapter.can_steer(), true, handle.steer.is_some());
@@ -250,7 +253,7 @@ pub async fn run_loop(
                     // A stop request (or all senders dropped, i.e. app shutdown)
                     // ends the pass.
                     if changed.is_err() || *cancel.borrow_and_update() {
-                        cancelled = true;
+                        outcome = PassOutcome::Stopped;
                         break;
                     }
                 }
@@ -269,12 +272,10 @@ pub async fn run_loop(
             );
         }
 
-        let mut ready = false;
-        let mut blocked = false;
-        if !cancelled {
+        if !matches!(outcome, PassOutcome::Stopped) {
             match execution::read_result(&cfg.progress_path, n) {
                 Ok(AgentResult::Blocked { reason }) => {
-                    blocked = true;
+                    outcome = PassOutcome::Blocked;
                     let _ = execution::append_progress(&cfg.progress_path, &format!("Blocked: {reason}"));
                     on_event(n, &NormalizedEvent::AssistantText { text: format!("Blocked: {reason}") });
                 }
@@ -282,7 +283,7 @@ pub async fn run_loop(
                     let mut seen = std::collections::HashSet::new();
                     let checks: Vec<_> = cfg.execution.verify.iter().chain(&checks)
                         .filter(|check| seen.insert(check.command.clone())).collect();
-                    ready = !checks.is_empty();
+                    let mut ready = !checks.is_empty();
                     if checks.is_empty() {
                         on_event(n, &NormalizedEvent::Failed { reason: "No verification checks supplied. Report the task's executable checks or configure .loopfleet.json.".into() });
                     }
@@ -309,8 +310,9 @@ pub async fn run_loop(
                         .collect::<Vec<_>>().join("\n");
                     let feedback = if ready { format!("Runner verification passed.\nSUMMARY: {summary}") } else { format!("Runner verification failed. Fix these checks before reporting ready:\n{failures}") };
                     if let Err(error) = execution::append_progress(&cfg.progress_path, &feedback) {
-                        ready = false;
                         on_event(n, &NormalizedEvent::Failed { reason: format!("Cannot record verification progress: {error}") });
+                    } else if ready {
+                        outcome = PassOutcome::Verified;
                     }
                 }
                 Err(reason) => {
@@ -319,7 +321,9 @@ pub async fn run_loop(
                 }
             }
         }
-        cancelled |= *cancel.borrow() || cancel.has_changed().is_err();
+        if *cancel.borrow() || cancel.has_changed().is_err() {
+            outcome = PassOutcome::Stopped;
+        }
 
         match git
             .snapshot(
@@ -344,33 +348,14 @@ pub async fn run_loop(
             }
         }
 
-        // A stop honored during this pass ends the run once its snapshot is safe.
-        if cancelled {
-            return LoopOutcome {
-                state: RunState::Stopped,
-                iterations,
-                reset_at: None,
-            };
-        }
-
-        if ready || blocked {
-            return LoopOutcome {
-                state: if ready { RunState::Completed } else { RunState::Blocked },
-                iterations,
-                reset_at: None,
-            };
-        }
-
-        // The agent hit a rate limit and the pass didn't otherwise finish. Rolling
-        // into the next fresh pass would just hit the same wall, so end the run
-        // limit-reached; the caller schedules a re-run once the limit resets.
-        if let Some(reset_at) = rate_limited {
-            return LoopOutcome {
-                state: RunState::LimitReached,
-                iterations,
-                reset_at,
-            };
-        }
+        let (state, reset_at) = match outcome {
+            PassOutcome::Retry => continue,
+            PassOutcome::RateLimited(reset) => (RunState::LimitReached, reset),
+            PassOutcome::Verified => (RunState::Completed, None),
+            PassOutcome::Blocked => (RunState::Blocked, None),
+            PassOutcome::Stopped => (RunState::Stopped, None),
+        };
+        return LoopOutcome { state, iterations, reset_at };
     }
 
     LoopOutcome {
@@ -1105,6 +1090,29 @@ mod tests {
             ]
         );
         assert_ne!(outcome.iterations[0].commit, outcome.iterations[1].commit);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn result_and_verification_take_precedence_over_a_limit_notice() {
+        let git = GitActor::spawn();
+        let reset = "2025-01-15T10:30:00Z";
+        for (id, report, expected) in [
+            ("verified-limit", None, RunState::Completed),
+            ("blocked-limit", Some(r#"{"status":"blocked","reason":"Start Docker and resume."}"#), RunState::Blocked),
+            ("missing-limit", Some(""), RunState::LimitReached),
+            ("unchecked-limit", Some(r#"{"status":"ready","summary":"Done","checks":[]}"#), RunState::LimitReached),
+        ] {
+            let (cfg, _repo, _root, _prog) = setup(id, 3, &git).await;
+            let mut adapter = ScriptedAdapter::new(cfg.progress_path.clone(), Some(1));
+            adapter.result_override = report;
+            adapter.rate_limit_on = Some((1, Some(reset.into())));
+            let (_tx, mut cancel) = watch::channel(false);
+            let outcome = run_loop(&adapter, &git, &cfg, &mut cancel, &mut mpsc::channel(1).1, &mut |_, _| {}).await;
+            assert_eq!(outcome.state, expected, "{id}");
+            assert_eq!(outcome.reset_at.as_deref(), (expected == RunState::LimitReached).then_some(reset));
+            assert_eq!(outcome.iterations.len(), 1);
+            assert_eq!(adapter.call.load(Ordering::SeqCst), 1);
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]
