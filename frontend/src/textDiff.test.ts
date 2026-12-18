@@ -28,4 +28,28 @@ describe("diffLines", () => {
       deletions: 1,
     });
   });
+
+  it("finds the best alignment even when the first greedy match is wrong", () => {
+    const middle = Array.from({ length: 100 }, (_, i) => "Task " + i);
+    const original = ["title", "a", "b", "c", "d", ...middle, "old", ""];
+    const proposed = ["title", "b", "a", "b", "c", ...middle, "new", ""];
+    expect(diffLines(original.join("\n"), proposed.join("\n"))).toEqual({
+      patch: [
+        " title", "+b", " a", " b", " c", "-d",
+        ...middle.map((line) => " " + line),
+        "-old", "+new", " ",
+      ].join("\n"),
+      insertions: 2,
+      deletions: 2,
+    });
+  });
+
+  it("keeps repeated lines aligned across distant insertions and deletions", () => {
+    const middle = "same\n".repeat(65_536);
+    expect(diffLines(middle + "old", "one\ntwo\n" + middle)).toEqual({
+      patch: "+one\n+two\n" + " same\n".repeat(65_536) + "-old\n+",
+      insertions: 3,
+      deletions: 1,
+    });
+  });
 });
