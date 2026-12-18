@@ -67,3 +67,5 @@ brew install --cask matija/tap/loopfleet
 ## Build from source 🛠️
 
 See [`build/README.md`](build/README.md).
+
+The [state machine map](docs/state-machines.md) traces a run from launch through verification, recovery and merge.
