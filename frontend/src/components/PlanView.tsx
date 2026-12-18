@@ -13,6 +13,7 @@ import {
   scheduleLaunch,
 } from "../commands";
 import { normalizeDisplayText, taskSummary } from "../displayText";
+import { checkLaunch, launchButton, type LaunchState } from "../launchState";
 import { onRunStatus } from "../events";
 import { preferredAgent, readLaunchPrefs, writeLaunchPrefs } from "../launchPrefs";
 import { isActiveRun, RUN_STATUS_LABEL, taskRunToResume } from "../status";
@@ -45,7 +46,6 @@ import { TapComposer } from "./TapComposer";
 import { finishedRunTone, MetaRow, useHoverOpen, worktreeBranch } from "./RunDock";
 import type {
   AgentStatus,
-  AgentUsageCheck,
   PlanView as Plan,
   RunStatus,
   TaskStatus,
@@ -654,28 +654,16 @@ export function LaunchControl({
   // own default model.
   const [model, setModel] = useState<string>("");
   const [passes, setPasses] = useState<number | "">("");
-  const [menuOpen, setMenuOpen] = useState(false);
-  const [launching, setLaunching] = useState(false);
-  // Set while the pre-launch `check_agent_usage` probe is in flight, so the
-  // button can say "Checking…" instead of sitting idle for however long the
-  // probe takes.
-  const [checking, setChecking] = useState(false);
-  // Set when the probe comes back "blocked" — holds the check so the prompt
-  // can show the reset time and offer scheduling against it.
-  const [blockedCheck, setBlockedCheck] = useState<AgentUsageCheck | null>(
-    null,
-  );
-  // Success swaps the button's own label briefly rather than popping a
-  // floating confirmation — a Popover here would portal to document.body and
-  // could land on top of the next task's row. Errors still use the Popover
-  // below since they need to stay put until the user reads/dismisses them.
-  const [justLaunched, setJustLaunched] = useState(false);
-  const [msg, setMsg] = useState<{ text: string; ok: false } | null>(null);
-  // Scheduling a start for when the limit resets is a separate action from
-  // Run — it books a `scheduleLaunch` for later rather than starting now — so
-  // it gets its own in-flight/confirmation state alongside `launching`.
-  const [scheduling, setScheduling] = useState(false);
-  const [justScheduled, setJustScheduled] = useState(false);
+  const [state, setState] = useState<LaunchState>({ phase: "idle" });
+  const button = launchButton(state, !!repairRunId);
+  const close = () => setState({ phase: "idle" });
+
+  useEffect(() => {
+    if (state.phase !== "launched" && state.phase !== "scheduled") return;
+    const timer = setTimeout(() => setState({ phase: "idle" }), 1500);
+    return () => clearTimeout(timer);
+  }, [state]);
+
   // Headroom for the agent about to be launched, from the same store the
   // agents panel and the run toolbar read — the state on screen is the state
   // the run will meet.
@@ -758,8 +746,7 @@ export function LaunchControl({
   }
 
   async function doLaunch() {
-    setLaunching(true);
-    setMsg(null);
+    setState({ phase: "launching" });
     const maxIterations = Math.max(1, passes || 1);
     try {
       const options = { agent, model: model.trim() || null, maxIterations };
@@ -768,56 +755,22 @@ export function LaunchControl({
         : await launchRun({ projectId, planId, taskAnchor, ...options });
       onLaunch(runId, agent, model.trim(), maxIterations);
       onLaunched();
-      setJustLaunched(true);
-      setTimeout(() => setJustLaunched(false), 1500);
+      setState({ phase: "launched" });
     } catch (e) {
-      setMsg({ text: String(e), ok: false });
-    } finally {
-      setLaunching(false);
+      setState({ phase: "error", message: String(e) });
     }
   }
-
-  // How long the pre-launch usage probe gets before this control gives up
-  // waiting and launches anyway — set above the backend adapter probe's own
-  // 20s bound (see `USAGE_PROBE_TIMEOUT`) so that timeout, not this one, is
-  // normally what decides. A stuck or failed probe should never be able to
-  // hold the Run button hostage.
-  const USAGE_CHECK_TIMEOUT_MS = 25_000;
 
   async function launch() {
-    setMenuOpen(false);
-    setChecking(true);
-    setMsg(null);
-    // A probe failure or a client-side timeout both resolve to `null` here,
-    // so either one falls through to "launch immediately" below exactly like
-    // a "proceed" verdict — the check is a courtesy, not a gate that can wedge
-    // the button.
-    const check = await Promise.race<AgentUsageCheck | null>([
-      checkAgentUsage(agent).catch(() => null),
-      new Promise((resolve) =>
-        setTimeout(() => resolve(null), USAGE_CHECK_TIMEOUT_MS),
-      ),
-    ]);
-    setChecking(false);
-    if (check && check.decision !== "proceed") {
-      setBlockedCheck(check);
-      return;
-    }
-    await doLaunch();
+    setState({ phase: "checking" });
+    const next = await checkLaunch(checkAgentUsage(agent));
+    if (next.phase === "launching") await doLaunch();
+    else setState(next);
   }
 
-  // Books a `scheduleLaunch` for the instant the exhausted agent's window
-  // reopens, so the run fires unattended instead of the user having to
-  // remember to come back and press Run. `resetAt` defaults to the headroom
-  // store's figure but the blocked-launch prompt passes the just-probed
-  // instant explicitly, since that snapshot may be newer than what's landed
-  // in the shared store yet. Only reachable when a reset instant is known —
-  // callers must guard `null` themselves.
   async function scheduleForReset(resetAt: number | null = resetAtMs) {
     if (resetAt === null) return;
-    setMenuOpen(false);
-    setScheduling(true);
-    setMsg(null);
+    setState({ phase: "scheduling" });
     try {
       await scheduleLaunch({
         planId,
@@ -827,36 +780,16 @@ export function LaunchControl({
         maxIterations: passCount,
         launchAt: new Date(resetAt).toISOString(),
       });
-      setJustScheduled(true);
-      setTimeout(() => setJustScheduled(false), 1500);
+      setState({ phase: "scheduled" });
     } catch (e) {
-      setMsg({ text: String(e), ok: false });
-    } finally {
-      setScheduling(false);
+      setState({ phase: "error", message: String(e) });
     }
   }
 
-  // The blocked verdict's reset instant, when the probe reported one — used
-  // by the blocked-launch prompt's copy and its "schedule" action.
-  const blockedResetAtMs =
-    blockedCheck && blockedCheck.decision !== "proceed"
-      ? blockedCheck.decision.blocked.reset_at_ms
-      : null;
-  // The spent window's own name (e.g. "5h", "weekly"), read off the same
-  // snapshot the headroom chip uses — the probe verdict itself only carries
-  // the reset instant, not which window ran out.
+  const blockedResetAtMs = state.phase === "blocked" ? state.resetAt : null;
   const blockedWindow = snapshots[selectedAgent]?.limit_window ?? null;
-
-  // Mirrored onto the DOM so plan.css's `:has(.launch--engaged)` can keep the
-  // row visible while the menu/result popover is open — both now portal to
-  // document.body via Popover, out of reach of a plain `:has(.launch__menu)`.
-  const engaged =
-    menuOpen ||
-    msg !== null ||
-    justLaunched ||
-    justScheduled ||
-    checking ||
-    blockedCheck !== null;
+  const engaged = state.phase !== "idle";
+  const disabled = noAgents || button.disabled || !agent;
 
   const content = (
     <div
@@ -874,23 +807,17 @@ export function LaunchControl({
     >
       <SplitButton
         className="launch__run"
-        onClick={repairRunId ? () => setMenuOpen(true) : launch}
-        onChevronClick={() => setMenuOpen((v) => !v)}
+        onClick={repairRunId ? () => setState({ phase: "options" }) : launch}
+        onChevronClick={() => setState({ phase: state.phase === "options" ? "idle" : "options" })}
         chevronLabel="Choose agent and passes"
-        disabled={noAgents || checking || launching || !agent}
+        disabled={disabled}
         chevronRef={chevronRef}
       >
-        {checking
-          ? "Checking…"
-          : launching
-            ? "Launching…"
-            : justLaunched
-              ? "Launched"
-              : repairRunId ? "Resume with Agent" : "Run"}
+        {button.label}
       </SplitButton>
       <Popover
-        open={menuOpen}
-        onClose={() => setMenuOpen(false)}
+        open={state.phase === "options"}
+        onClose={close}
         anchorRef={chevronRef}
         placement="bottom-end"
         role={repairRunId ? "dialog" : "menu"}
@@ -954,7 +881,7 @@ export function LaunchControl({
               <button
                 type="button"
                 className="launch__schedule"
-                disabled={resetAtMs === null || scheduling}
+                disabled={resetAtMs === null}
                 title={
                   resetAtMs === null
                     ? "The agent hasn't reported when this window resets, so a start can't be scheduled — launch manually once it reports a limit."
@@ -962,13 +889,9 @@ export function LaunchControl({
                 }
                 onClick={() => scheduleForReset()}
               >
-                {scheduling
-                  ? "Scheduling…"
-                  : justScheduled
-                    ? "Scheduled"
-                    : resetAtMs === null
-                      ? "Start when the limit resets"
-                      : `Start at ${formatResetTime(resetAtMs, now)}`}
+                {resetAtMs === null
+                  ? "Start when the limit resets"
+                  : `Start at ${formatResetTime(resetAtMs, now)}`}
               </button>
             )}
           </div>
@@ -1018,25 +941,25 @@ export function LaunchControl({
           </button>
         </div>
         {repairRunId && (
-          <button type="button" className="toolbar-btn" onClick={launch} disabled={noAgents || checking || launching || !agent}>
+          <button type="button" className="toolbar-btn" onClick={launch} disabled={disabled}>
             Resume work
           </button>
         )}
       </Popover>
       <Popover
-        open={msg !== null}
-        onClose={() => setMsg(null)}
+        open={state.phase === "error"}
+        onClose={close}
         anchorRef={chevronRef}
         placement="bottom-end"
         role="dialog"
         aria-label="Launch result"
         className="launch__result msg msg--err"
       >
-        {msg?.text}
+        {state.phase === "error" && state.message}
       </Popover>
       <Popover
-        open={blockedCheck !== null}
-        onClose={() => setBlockedCheck(null)}
+        open={state.phase === "blocked"}
+        onClose={close}
         anchorRef={chevronRef}
         placement="bottom-end"
         role="dialog"
@@ -1057,11 +980,7 @@ export function LaunchControl({
             <button
               type="button"
               className="launch__blocked-schedule"
-              onClick={() => {
-                const resetAt = blockedResetAtMs;
-                setBlockedCheck(null);
-                scheduleForReset(resetAt);
-              }}
+              onClick={() => scheduleForReset(blockedResetAtMs)}
             >
               Schedule for {formatResetTime(blockedResetAtMs, now)}
             </button>
@@ -1069,17 +988,14 @@ export function LaunchControl({
           <button
             type="button"
             className="launch__blocked-run"
-            onClick={() => {
-              setBlockedCheck(null);
-              doLaunch();
-            }}
+            onClick={doLaunch}
           >
             Run anyway
           </button>
           <button
             type="button"
             className="launch__blocked-cancel"
-            onClick={() => setBlockedCheck(null)}
+            onClick={close}
           >
             Cancel
           </button>
