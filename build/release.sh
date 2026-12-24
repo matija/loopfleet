@@ -65,6 +65,7 @@ banner "Release Loopfleet $VERSION ($RELEASE_TAG) for $TARGET_TRIPLE"
 
 cd "$ROOT"
 npm run tauri build -- --target "$TARGET_TRIPLE"
+verify_bundle_architecture "$TARGET_TRIPLE" "$BUNDLE_DIR/macos/Loopfleet.app/Contents/MacOS/loopfleet"
 
 DMG="$(find "$BUNDLE_DIR/dmg" -maxdepth 1 -name '*.dmg' -print -quit)"
 [[ -n "$DMG" ]] || { err "no .dmg found under $BUNDLE_DIR/dmg"; exit 1; }

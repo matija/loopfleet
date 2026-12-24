@@ -39,15 +39,19 @@ make release                    # release the current version
 npm run release -- 0.3.8        # bump, commit, push, and release
 ```
 
-The command runs the Apple Silicon release, then Intel, then updates every
-download link and version badge in `../loopfleet.web`. It builds the website,
-commits the changes, and pushes its default branch. GitHub Actions deploys it.
+The command runs the Apple Silicon release, then Intel. Each build checks the
+app binary architecture before publication. The command then checks both
+published downloads and updates `../loopfleet.web/release.json`. It builds and
+tests the website, commits the manifest, and pushes its default branch.
+GitHub Actions deploys it.
 The website checkout must be clean and match its remote default branch.
 Both Rust targets must be installed before the command starts.
 
 If only the website update fails, fix the error and run `npm run release:website`
 to retry without rebuilding the app. If a website push failed, push that commit
 from the website checkout first. `RELEASE_TAG` also applies to website updates.
+Set `MINIMUM_TESTED_MACOS` only if release QA tested that macOS version. The
+site does not carry this value forward to a different release.
 The separate architecture commands below remain available for recovery.
 
 Release builds run on an **Apple Silicon (arm64) macOS host**, which builds

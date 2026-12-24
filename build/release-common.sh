@@ -242,6 +242,17 @@ if [[ "${RELEASE_PREFLIGHT_ONLY:-}" == "1" ]]; then
   exit 0
 fi
 
+verify_bundle_architecture() {
+  local target="$1" executable="$2" expected actual
+  case "$target" in
+    aarch64-apple-darwin) expected=arm64 ;;
+    x86_64-apple-darwin) expected=x86_64 ;;
+    *) err "unsupported macOS target: $target"; return 1 ;;
+  esac
+  actual="$(lipo -archs "$executable")" || return 1
+  [[ "$actual" == "$expected" ]] || { err "expected $expected in $executable, found $actual"; return 1; }
+}
+
 notarize_dmg() {
   local dmg="$1"
   step "Notarizing $(basename "$dmg")..."
