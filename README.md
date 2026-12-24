@@ -47,6 +47,8 @@ use notes (`can_steer() == false`).
 
 ## Download
 
+See the [Loopfleet website](https://loopfleet.tandoku.hr/) for installation requirements and the [first-task guide](https://loopfleet.tandoku.hr/docs/getting-started/).
+
 <!-- download-links:start -->
 **Download Loopfleet 0.4.5** —
 [Apple Silicon](https://github.com/matija/loopfleet/releases/download/0.4.5/Loopfleet_0.4.5_aarch64.dmg)
