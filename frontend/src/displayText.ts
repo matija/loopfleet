@@ -2,6 +2,7 @@
 // prompts, but remove lightweight formatting syntax from compact UI labels.
 export function normalizeDisplayText(value: string): string {
   return value
+    .replace(/\[([^\]\n]+)\]\(#[^()\s]+\)/g, "$1")
     .replace(/\*\*([^*]+)\*\*/g, "$1")
     .replace(/__([^_]+)__/g, "$1")
     .replace(/`([^`]+)`/g, "$1")

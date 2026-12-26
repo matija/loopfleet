@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { taskSummary } from "./displayText";
+import { normalizeDisplayText, taskSummary } from "./displayText";
+
+it("keeps the full numbered title of a task linked to a plan heading", () => {
+  expect(normalizeDisplayText("[T2. Extract `esploro-core` from Tauri](#t2-extract-core)"))
+    .toBe("T2. Extract esploro-core from Tauri");
+});
 
 describe("taskSummary", () => {
   it("returns short text unchanged", () => {

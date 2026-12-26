@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { planOverview } from "../commands";
-import { taskSummary } from "../displayText";
+import { normalizeDisplayText } from "../displayText";
 import { useSidebarCollapsed } from "../sidebarCollapse";
 import type { PlanView as Plan } from "../types";
 import { IconButton } from "./Button";
@@ -111,6 +111,7 @@ function PlanTreeGroup({
   const renderTask = (task: Plan["tasks"][number]) => {
     const id = `task:${plan.plan_id}:${task.anchor}`;
     const StatusIcon = STATUS_ICON[task.status];
+    const title = normalizeDisplayText(task.text);
     return (
       <button
         key={task.anchor}
@@ -132,8 +133,8 @@ function PlanTreeGroup({
         >
           <StatusIcon size={16} />
         </span>
-        <span className="tree-item__text">
-          {taskSummary(task.text)}
+        <span className="tree-item__text" title={title}>
+          {title}
         </span>
         {task.run_count > 0 && (
           <span
