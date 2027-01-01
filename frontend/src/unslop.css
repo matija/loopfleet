@@ -73,7 +73,7 @@ textarea {
 }
 
 .titlebar__name {
-  font-size: 16px;
+  font-size: 15px;
   font-weight: 600;
   letter-spacing: var(--tracking-tight);
   color: var(--c-text);
@@ -197,7 +197,7 @@ textarea {
 }
 
 .project-item__name {
-  font-size: 15px;
+  font-size: 13px;
   font-weight: 500;
 }
 
