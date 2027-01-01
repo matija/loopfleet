@@ -24,11 +24,19 @@ npm install --prefix frontend
 From the repo root:
 
 ```sh
-npm run tauri dev
+make dev
 ```
 
-This launches the Rust app and, via `beforeDevCommand`, the Vite dev server for
-the frontend. Both rebuild on change.
+This installs JS dependencies and launches the Rust app; via `beforeDevCommand`
+it also starts the Vite dev server for the frontend. Both rebuild on change.
+
+Run the full check suite with:
+
+```sh
+make verify
+```
+
+Install JS dependencies without starting the app with `make deps`.
 
 ## Release
 
