@@ -18,11 +18,10 @@
  * for its own subtree by proximity — the tokens are inherited custom
  * properties, and the nearest declaring ancestor supplies them.
  *
- * dark is the default theme — a supervisor/cockpit tool that
- * lives beside terminals reads best dark — so it also applies with no
- * data-theme attribute set at all. Its :root arm and every [data-theme] arm
- * share the same specificity (0,1,0), so on the root itself the later block in
- * source order wins: theme blocks must stay below dark's.
+ * unslop is the default theme, so it also applies with no data-theme attribute
+ * set at all. Its :root arm and every [data-theme] arm share the same
+ * specificity (0,1,0), so on the root itself the later block in source order
+ * wins: the other theme blocks stay below unslop's.
  *
  * --- derivation rules: upstream roles → tokens ---
  *
@@ -118,38 +117,85 @@
   font-display: swap;
 }
 
+@font-face {
+  font-family: "Geist";
+  src: url("./assets/fonts/Geist-Variable.woff2") format("woff2");
+  font-style: normal;
+  font-weight: 100 900;
+  font-display: swap;
+  unicode-range: U+20-7E, U+A0-AC, U+AE-FF, U+131, U+152-153, U+2BC, U+2C6, U+2DA, U+2DC, U+300-304, U+308-309, U+323, U+1EA0-1EA1, U+1EA4-1EAD, U+1EB8-1EB9, U+1EBE-1EC7, U+1ECC-1ECD, U+1ED0-1ED9, U+2013-2014, U+2018-201A, U+201C-201E, U+2022, U+2026, U+2032-2033, U+2039-203A, U+2044, U+20AC, U+2122, U+2191, U+2193, U+2212;
+}
+
+@font-face {
+  font-family: "Geist";
+  src: url("./assets/fonts/Geist-LatinExt-Variable.woff2") format("woff2");
+  font-style: normal;
+  font-weight: 100 900;
+  font-display: swap;
+  unicode-range: U+20, U+A0, U+100-113, U+116-12B, U+12E-130, U+132-137, U+139-13E, U+141-148, U+14A-14D, U+150-151, U+154-17E, U+18F, U+192, U+1A0-1A1, U+1AF-1B0, U+1CD-1CE, U+1E4-1E9, U+218-21B, U+237, U+259, U+2B9, U+2BC, U+2C7-2C8, U+2DD, U+300-301, U+303-304, U+306-30C, U+31B, U+323, U+326-328, U+1E20-1E21, U+1E80-1E85, U+1E9E, U+1EF2-1EF9, U+2020, U+20AA, U+20B1, U+20B4, U+20B9, U+20BD, U+A78B-A78C;
+}
+
+@font-face {
+  font-family: "Inter";
+  src: url("./assets/fonts/Inter-Variable.woff2") format("woff2");
+  font-style: normal;
+  font-weight: 100 900;
+  font-display: swap;
+  unicode-range: U+0, U+20-7E, U+A0-AC, U+AE-FF, U+131, U+152-153, U+1D5-1D8, U+1DB-1DC, U+1DE-1DF, U+1FA-1FB, U+22A-22D, U+2BB-2BC, U+2C6, U+2DA, U+2DC, U+300-304, U+308-30A, U+323, U+327, U+1E08-1E09, U+1E2E-1E2F, U+1E4C-1E4F, U+1EA0-1EA1, U+1EA4-1EAD, U+1EB8-1EB9, U+1EBE-1EC7, U+1ECC-1ECD, U+1ED0-1ED9, U+2002, U+2009, U+200B, U+2010-2014, U+2018-201A, U+201C-201E, U+2022, U+2026, U+202F, U+2032-2033, U+2039-203A, U+2044, U+20AC, U+2122, U+2191, U+2193, U+2212, U+FEFF;
+}
+
+@font-face {
+  font-family: "Inter";
+  src: url("./assets/fonts/Inter-LatinExt-Variable.woff2") format("woff2");
+  font-style: normal;
+  font-weight: 100 900;
+  font-display: swap;
+  unicode-range: U+0, U+20, U+A0, U+100-130, U+132-148, U+14A-151, U+154-1C3, U+1C5-254, U+256-27B, U+27E-284, U+286-290, U+292-2A4, U+2A6-2BA, U+2BC-2C5, U+2C7-2CC, U+2CE-2D7, U+2DD-301, U+303-304, U+306-309, U+30C, U+30F, U+31B, U+323, U+326, U+328, U+1E00-1E9B, U+1E9D-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20AF, U+20B1-20B5, U+20B8-20BA, U+20BC-20BF, U+2113, U+2C7C, U+2C7F, U+A7FF;
+}
+
 :root {
-  --font-sans: "Readex Pro", -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", sans-serif;
+  --font-sans: "Geist", "Readex Pro", -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", sans-serif;
+  --font-ui: "Inter", "Geist", -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
   --font-mono: "SF Mono", ui-monospace, "JetBrains Mono", Menlo, monospace;
   --text-2xs: 10px;
-  --text-xs: 11px;
-  --text-sm: 12px;
-  --text-base: 13px;
+  --text-pill: 11.5px;
+  --text-xs: 12px;
+  --text-control: 12.5px;
+  --text-sm: 13px;
+  --text-base: 14px;
   --text-md: 15px;
+  --text-section: 17px;
   --text-lg: 18px;
+  --text-card: 20px;
   --text-xl: 26px;
+  --text-display: 38px;
   --leading-tight: 1.3;
   --leading-normal: 1.5;
   --tracking-tight: -0.025em;
   --tracking-normal: 0;
   --tracking-wide: 0.08em;
   --space-1: 4px;
+  --space-1-5: 6px;
   --space-2: 8px;
   --space-3: 12px;
   --space-4: 16px;
-  --space-5: 24px;
-  --space-6: 32px;
+  --space-5: 20px;
+  --space-6: 24px;
+  --space-7: 32px;
   --space-8: 48px;
+  --radius-tag: 4px;
   --radius-sm: 6px;
   --radius-md: 8px;
+  --radius-card: 10px;
   --radius-lg: 12px;
+  --radius-stat: 16px;
   --radius-pill: 999px;
-  --sidebar-w: 248px;
-  --titlebar-h: 48px;
+  --sidebar-w: 268px;
+  --titlebar-h: 56px;
   --titlebar-leading-inset: 92px;
-  --toolbar-h: 48px;
-  --control-h: 28px;
-  --control-h-lg: 28px;
+  --toolbar-h: 56px;
+  --control-h: 32px;
+  --control-h-lg: 32px;
   --row-h: 32px;
   --form-w: 720px;
   --motion-fast: 0.12s;
@@ -166,14 +212,65 @@
 [data-theme] {
   --c-chrome: color-mix(in srgb, var(--c-surface) 94%, var(--c-text));
   --c-chrome-glass: color-mix(in srgb, var(--c-chrome) 88%, transparent);
+  --c-sidebar-bg: var(--c-chrome-glass);
+  --c-side-active: var(--c-surface-3);
   --c-control: linear-gradient(var(--c-surface), var(--c-surface-2));
+  --c-bg-raised: var(--c-surface-2);
   --shadow-control: 0 1px 2px var(--c-shadow-1), var(--shadow-chip-hi);
   --shadow-pane: 0 1px 3px var(--c-shadow-1);
 }
 
-/* --- theme: dark (default) --- */
-
 :root,
+[data-theme="unslop"] {
+  color-scheme: light;
+
+  --c-bg: #ffffff;
+  --c-surface: #ffffff;
+  --c-surface-2: #f9f9fb;
+  --c-surface-3: #f1f3f7;
+  --c-surface-hover: #f5f5f7;
+  --c-border: #e5e7eb;
+  --c-border-strong: #d2d2d2;
+
+  --c-text: #111111;
+  --c-text-muted: #5e5e60;
+  --c-text-faint: #646b79;
+
+  --c-accent: #194afb;
+  --c-accent-quiet: #eef2ff;
+  --c-accent-text: #194afb;
+  --c-accent-border: #bfd0ff;
+  --c-accent-quiet-hover: #e0e7ff;
+  --c-accent-border-hover: #a8bcff;
+  --c-accent-text-hover: #153eda;
+  --c-on-accent: #ffffff;
+
+  --c-ok: #187a33;
+  --c-ok-wash: #e4f9eb;
+  --c-ok-quiet: #c9f0d6;
+  --c-ok-tint: #c9f0d6;
+  --c-warn: #a15600;
+  --c-warn-wash: #fef3c7;
+  --c-warn-quiet: #fde68a;
+  --c-warn-tint: #fde68a;
+  --c-warn-loud: #fde68a;
+  --c-danger: #c4262e;
+  --c-danger-wash: #ffe9ea;
+  --c-danger-quiet: #ffd1d4;
+  --c-danger-tint: #ffd1d4;
+  --c-danger-loud: #ffe9ea;
+
+  --c-scrim: rgba(17, 17, 17, 0.32);
+  --c-shadow-1: rgba(23, 23, 23, 0.06);
+  --c-shadow-2a: rgba(23, 23, 23, 0.12);
+  --c-shadow-2b: rgba(23, 23, 23, 0.06);
+  --c-shadow-card: rgba(255, 255, 255, 0);
+  --c-shadow-chip-hi: rgba(255, 255, 255, 0.7);
+  --c-shadow-chip-pressed: rgba(17, 17, 17, 0.06);
+  --c-sidebar-bg: linear-gradient(90deg, #fbf9f7, #f8f7fc);
+  --c-side-active: linear-gradient(90deg, #f0eeec, #ebeaef);
+}
+
 [data-theme="dark"] {
   /* Native chrome (scrollbars, form controls, overlay-titlebar traffic
    * lights) reads against this, so it must track the field per theme. */
@@ -1490,6 +1587,12 @@
   --c-shadow-card: rgba(216, 223, 229, 0.03);
   --c-shadow-chip-hi: rgba(216, 223, 229, 0.04);
   --c-shadow-chip-pressed: rgba(0, 0, 0, 0.3);
+}
+
+:root[data-theme]:not([data-theme="unslop"]),
+[data-theme]:not([data-theme="unslop"]) {
+  --c-sidebar-bg: var(--c-chrome-glass);
+  --c-side-active: var(--c-surface-3);
 }
 
 /* --- base / reset --- */

@@ -1,4 +1,4 @@
-import { createContext, useContext, useCallback, useEffect, useRef, useState } from "react";
+import { createContext, useContext, useCallback, useEffect, useRef, useState, type CSSProperties } from "react";
 import { createPortal } from "react-dom";
 import { useAgentUsage } from "../agentUsage";
 import { agentCatalog, appSettings } from "../appData";
@@ -231,9 +231,23 @@ export function PlanCard({
       <header className="plan-card__head">
         <div className="plan-card__identity">
           <h3 title={plan.file_path}>{plan.title ?? plan.file_path.split("/").pop()}</h3>
-          <span className="plan-card__path">
-            {done.length} of {plan.tasks.length} accepted
-          </span>
+          <div className="plan-card__summary">
+            <span className="plan-card__count">{done.length}</span>{" "}
+            <span className="plan-card__path">of {plan.tasks.length} accepted</span>
+            <div
+              className="bar lg plan-card__bar"
+              role="progressbar"
+              aria-label="Accepted tasks"
+              aria-valuemin={0}
+              aria-valuemax={plan.tasks.length}
+              aria-valuenow={done.length}
+              style={{
+                "--v": plan.tasks.length ? Math.round((done.length / plan.tasks.length) * 100) : 0,
+              } as CSSProperties}
+            >
+              <i />
+            </div>
+          </div>
         </div>
         {hasNextTask && (
           <ContinuePlanButton

@@ -58,7 +58,14 @@ export function AppShell({
         inert={sidebarHidden ? true : undefined}
       >
         <div className="sidebar__top" data-tauri-drag-region="deep">
-          <span className="titlebar__name">Loopfleet</span>
+          <span className="titlebar__brand">
+            <span className="brand-mark" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
+                <path d="M12 12c-2-2.67-4-4-6-4a4 4 0 1 0 0 8c2 0 4-1.33 6-4Zm0 0c2 2.67 4 4 6 4a4 4 0 0 0 0-8c-2 0-4 1.33-6 4Z" />
+              </svg>
+            </span>
+            <span className="titlebar__name">Loopfleet</span>
+          </span>
         </div>
         {sidebar}
         <div className="sidebar__footer">

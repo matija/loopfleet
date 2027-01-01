@@ -76,6 +76,7 @@ const NEW_THEME_IDS = ["tairiki-dark", "tairiki-light", "dracula", "polar-aurora
 describe("THEMES", () => {
   it("lists every theme as an { id, label, appearance } triple", () => {
     expect(THEMES).toEqual([
+      { id: "unslop", label: "Unslop", appearance: "light" },
       { id: "dark", label: "Dark", appearance: "dark" },
       { id: "rose-pine-moon", label: "Rosé Pine Moon", appearance: "dark" },
       { id: "github-dark", label: "GitHub Dark", appearance: "dark" },

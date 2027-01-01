@@ -18,9 +18,8 @@ import "./toolbar.css";
 import "./popover.css";
 import "./select.css";
 import "./number-field.css";
-// After status.css and dock.css: the theme preview reuses their run-status
-// classes and tightens a couple of their layout rules for miniature scale.
 import "./theme-preview.css";
+import "./unslop.css";
 
 ReactDOM.createRoot(document.getElementById("root")!).render(
   <React.StrictMode>

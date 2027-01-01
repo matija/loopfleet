@@ -81,6 +81,7 @@ import {
   PanelBottomIcon,
   PanelLeftIcon,
   PlayIcon,
+  SearchIcon,
   TrashIcon,
   type IconProps,
 } from "./components/Icon";
@@ -1053,6 +1054,8 @@ export default function App() {
               title="Command palette"
               aria-label="Open command palette"
             >
+              <SearchIcon size={14} className="toolbar__palette-icon" />
+              <span className="toolbar__palette-label">Search</span>
               <kbd>⌘K</kbd>
             </button>
             {resumePrompt && (

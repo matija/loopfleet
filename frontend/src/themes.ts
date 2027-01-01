@@ -13,6 +13,7 @@
 
 /// Ids must match the [data-theme="…"] blocks in tokens.css exactly.
 export type ThemeId =
+  | "unslop"
   | "dark"
   | "rose-pine-moon"
   | "github-dark"
@@ -42,10 +43,8 @@ export type Theme = {
   appearance: ThemeAppearance;
 };
 
-/// dark is first because it's the default — tokens.css also applies it via
-/// :root with no attribute set, so it's what the app looks like before any
-/// preference is read.
 export const THEMES: readonly Theme[] = [
+  { id: "unslop", label: "Unslop", appearance: "light" },
   { id: "dark", label: "Dark", appearance: "dark" },
   { id: "rose-pine-moon", label: "Rosé Pine Moon", appearance: "dark" },
   { id: "github-dark", label: "GitHub Dark", appearance: "dark" },
@@ -59,7 +58,7 @@ export const THEMES: readonly Theme[] = [
   { id: "polar-aurora", label: "Polar Aurora", appearance: "dark" },
 ] as const;
 
-export const DEFAULT_THEME_ID: ThemeId = "dark";
+export const DEFAULT_THEME_ID: ThemeId = "unslop";
 
 /// Narrows an arbitrary value to a known theme id.
 export function isThemeId(value: unknown): value is ThemeId {

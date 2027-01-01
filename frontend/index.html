@@ -6,7 +6,7 @@
     <title>Loopfleet</title>
     <!-- Theme bootstrap. Runs before the bundle so the first paint is already
        * in the stored palette — applying the theme from React instead would
-       * flash the default dark palette for a frame on every launch.
+       * flash the default palette for a frame on every launch.
        *
        * Deliberately duplicates three things from src/themes.ts: the storage
        * key, the id list, and the default. It can't import them (a module
@@ -17,7 +17,7 @@
        * paints correctly. -->
     <script>
       (function () {
-        var THEMES = ["dark", "rose-pine-moon", "github-dark", "github-light", "tokyo-night", "tokyo-night-storm", "tokyo-night-light", "tairiki-dark", "tairiki-light", "dracula", "polar-aurora"];
+        var THEMES = ["unslop", "dark", "rose-pine-moon", "github-dark", "github-light", "tokyo-night", "tokyo-night-storm", "tokyo-night-light", "tairiki-dark", "tairiki-light", "dracula", "polar-aurora"];
         var stored;
         try {
           stored = localStorage.getItem("loopfleet.theme");
@@ -26,7 +26,7 @@
         }
         document.documentElement.setAttribute(
           "data-theme",
-          THEMES.indexOf(stored) === -1 ? "dark" : stored,
+          THEMES.indexOf(stored) === -1 ? "unslop" : stored,
         );
       })();
     </script>
